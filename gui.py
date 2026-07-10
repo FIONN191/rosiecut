@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""RosieCut — Fotor 录屏自动剪辑（原生桌面窗口 + 自然语言剪辑）.
+
+界面在一个原生 macOS 窗口里（WKWebView，不是浏览器标签页），内部用本地 HTTP
+服务承载页面逻辑。支持用人话说剪辑指令（离线解析；填了 Anthropic API key 就走
+Claude 理解更灵活）。也支持命令行透传:  RosieCut --cli input.mp4 -o out.mp4 ...
+不用 Tkinter：本机系统 Tk 在部分系统版本上损坏（AppKit 版本检查 panic）。
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import rosiecut
+import nl
+
+STATE = {
+    "lines": [],       # log lines
+    "busy": False,
+    "done": False,
+    "ok": False,
+    "out": None,
+    "last_ping": time.time(),
+}
+LOCK = threading.Lock()
+
+PRESET_KEYS = ("target", "paint_sec", "type_speed", "wait_sec", "last_wait")
+
+
+def app_support_dir():
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "RosieCut")
+
+
+def reveal(path):
+    """Show a finished file in the OS file manager, cross-platform."""
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-R", path])
+    elif sys.platform == "win32":
+        subprocess.run(f'explorer /select,"{os.path.normpath(path)}"')
+    else:
+        subprocess.run(["xdg-open", os.path.dirname(path)])
+
+
+PRESET_DIR = app_support_dir()
+PRESET_PATH = os.path.join(PRESET_DIR, "presets.json")
+WINDOW = None      # pywebview window (native mac); None in browser mode
+WEBVIEW = None     # the webview module, when a native window is used
+DEFAULT_PRESETS = {
+    "标准 15 秒": {"target": "15.5", "paint_sec": "1.67", "type_speed": "9",
+                  "wait_sec": "0.8", "last_wait": "0.8"},
+    "自动节拍": {"target": "", "paint_sec": "1.67", "type_speed": "9",
+                "wait_sec": "0.8", "last_wait": "0.8"},
+    "快节奏": {"target": "", "paint_sec": "1.2", "type_speed": "12",
+              "wait_sec": "0.6", "last_wait": "0.6"},
+}
+
+
+def load_presets():
+    try:
+        with open(PRESET_PATH) as f:
+            d = json.load(f)
+            if isinstance(d, dict) and d:
+                return d
+    except Exception:
+        pass
+    save_presets(DEFAULT_PRESETS)
+    return dict(DEFAULT_PRESETS)
+
+
+def save_presets(d):
+    os.makedirs(PRESET_DIR, exist_ok=True)
+    with open(PRESET_PATH, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+
+
+def log(msg):
+    with LOCK:
+        STATE["lines"].append(str(msg))
+
+
+class _Args:
+    def __init__(self, target, paint_sec, type_speed, wait_sec, last_wait_sec):
+        self.target = target
+        self.paint_sec = paint_sec
+        self.type_speed = type_speed
+        self.wait_sec = wait_sec
+        self.last_wait_sec = last_wait_sec
+
+
+def worker(src, args):
+    try:
+        base = os.path.splitext(os.path.basename(src))[0]
+        out_dir = os.path.dirname(src)
+        out = os.path.join(out_dir, f"{base}_part1.mp4")
+        cache = os.path.join(out_dir, f"{base}_metrics.npz")
+
+        log(f"分析录屏（首次约 1-2 分钟）: {os.path.basename(src)}")
+        metrics, fps, W, H, times = rosiecut.analyze(src, cache, log=log)
+        runs = rosiecut.classify(metrics, fps)
+        segs = rosiecut.plan(runs, fps, args, times)
+        total = sum(s["out"] for s in segs)
+        log(f"分段计划: {len(segs)} 段, 输出约 {total:.1f}s")
+        for s in segs:
+            log(f"  {s['kind']:5s} {s['start']:7.2f}-{s['end']:7.2f}s"
+                f"  x{s['speed']:<6.2f} -> {s['out']:.2f}s")
+        crop = rosiecut.detect_crop(src, runs, fps, W, H)
+        log(f"裁剪: {crop[0]}x{crop[1]}+{crop[2]}+{crop[3]}，渲染中…")
+        rosiecut.render(src, segs, crop, out)
+        log(f"✅ 完成: {out}")
+        with LOCK:
+            STATE.update(busy=False, done=True, ok=True, out=out)
+    except Exception:
+        log("❌ 出错了:\n" + traceback.format_exc())
+        with LOCK:
+            STATE.update(busy=False, done=True, ok=False)
+
+
+PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>RosieCut 自动剪辑</title>
+<style>
+ body{font-family:-apple-system,"PingFang SC",sans-serif;background:#111;color:#eee;
+      max-width:640px;margin:40px auto;padding:0 20px}
+ h1{font-size:22px} .sub{color:#888;font-size:13px;margin-bottom:24px}
+ .row{display:flex;gap:8px;margin-bottom:14px;align-items:center}
+ input[type=text]{flex:1;background:#1c1c1e;border:1px solid #333;color:#eee;
+      border-radius:8px;padding:10px;font-size:13px}
+ .opts{display:flex;gap:14px;margin-bottom:18px;flex-wrap:wrap}
+ .opts label{font-size:13px;color:#aaa}
+ .opts input{width:64px;background:#1c1c1e;border:1px solid #333;color:#eee;
+      border-radius:6px;padding:6px;margin-left:6px}
+ button{background:#2b2b2e;color:#eee;border:1px solid #444;border-radius:8px;
+      padding:10px 16px;font-size:14px;cursor:pointer}
+ button:hover{background:#3a3a3e} button:disabled{opacity:.4;cursor:default}
+ #go{background:#0a84ff;border-color:#0a84ff;width:100%;font-weight:600}
+ #log{background:#000;border:1px solid #333;border-radius:8px;padding:12px;
+      height:300px;overflow-y:auto;font:11px Menlo,monospace;white-space:pre-wrap;
+      margin-top:18px}
+ #reveal{width:100%;margin-top:10px;display:none;background:#30d158;
+      border-color:#30d158;color:#000;font-weight:600}
+ .nl{display:flex;gap:8px;margin-bottom:8px}
+ .nl input{flex:1}
+ #nlmsg{font-size:12px;color:#0a84ff;min-height:16px;margin-bottom:14px}
+ .preset{display:flex;gap:8px;align-items:center;margin-bottom:14px}
+ .preset span{font-size:13px;color:#aaa}
+ .preset select{flex:1;background:#1c1c1e;border:1px solid #333;color:#eee;
+      border-radius:8px;padding:9px;font-size:13px}
+ .preset input{background:#1c1c1e;border:1px solid #333;color:#eee;
+      border-radius:8px;padding:9px;font-size:13px}
+ .preset button{padding:9px 12px;font-size:13px}
+ details{margin-bottom:14px} summary{font-size:12px;color:#888;cursor:pointer}
+ #apikey{width:100%;margin-top:8px}
+</style></head><body>
+<h1>RosieCut 自动剪辑</h1>
+<div class="sub">Fotor 录屏 → 涂抹演示成片（1080×1920 · 30fps · 无音轨）。用人话说怎么剪。</div>
+<div class="row">
+  <input type="text" id="src" placeholder="选择或粘贴录屏文件路径…">
+  <button onclick="pick()">选择文件…</button>
+</div>
+<div class="nl">
+  <input type="text" id="nl" placeholder="用人话说：涂抹2秒、打字快一点、总时长15秒…"
+         onkeydown="if(event.key==='Enter')applyNl()">
+  <button onclick="applyNl()">应用</button>
+</div>
+<div id="nlmsg"></div>
+<div class="preset">
+  <span>预设</span>
+  <select id="presetSel" onchange="applyPreset()"></select>
+  <input type="text" id="presetName" placeholder="预设名" style="width:96px">
+  <button onclick="savePreset()">保存当前</button>
+  <button onclick="delPreset()">删除</button>
+</div>
+<div class="opts">
+  <label>目标时长(秒)<input id="target" value="" placeholder="自动"></label>
+  <label>涂抹段(秒)<input id="paint_sec" value="1.67"></label>
+  <label>打字倍速<input id="type_speed" value="9"></label>
+  <label>等待节拍(秒)<input id="wait_sec" value="0.8"></label>
+  <label>收尾(秒)<input id="last_wait" value="0.8"></label>
+</div>
+<details>
+  <summary>高级：接入 Claude API（可选，理解更灵活）</summary>
+  <input type="text" id="apikey" placeholder="Anthropic API key（留空则用离线解析，不联网）">
+</details>
+<button id="go" onclick="run()">开始剪辑</button>
+<div id="log"></div>
+<button id="reveal" onclick="post('/reveal')">在访达中显示成片</button>
+<script>
+let seen=0, timer=null;
+const $=id=>document.getElementById(id);
+async function post(u,d){const r=await fetch(u,{method:'POST',
+  headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});
+  return r.json();}
+async function pick(){const r=await post('/pick');if(r.path)$('src').value=r.path;}
+function curParams(){return {target:$('target').value,paint_sec:$('paint_sec').value,
+  type_speed:$('type_speed').value,wait_sec:$('wait_sec').value,
+  last_wait_sec:$('last_wait').value};}
+let PRESETS={};
+function fillPresetSel(sel){const s=$('presetSel');s.innerHTML='<option value="">— 选择预设 —</option>';
+  for(const n in PRESETS){const o=document.createElement('option');o.value=n;o.textContent=n;
+    if(n===sel)o.selected=true;s.appendChild(o);}}
+async function loadPresets(){const r=await (await fetch('/presets')).json();
+  PRESETS=r.presets||{};fillPresetSel();}
+function applyPreset(){const n=$('presetSel').value;if(!n||!PRESETS[n])return;
+  const p=PRESETS[n];for(const k of ['target','paint_sec','type_speed','wait_sec','last_wait'])
+    if(k in p)$(k).value=p[k];$('nlmsg').textContent='已套用预设：'+n;}
+async function savePreset(){const n=$('presetName').value.trim();
+  if(!n){$('nlmsg').textContent='请先填预设名';return;}
+  const c=curParams();const params={target:c.target,paint_sec:c.paint_sec,
+    type_speed:c.type_speed,wait_sec:c.wait_sec,last_wait:c.last_wait_sec};
+  const r=await post('/preset_save',{name:n,params:params});
+  if(r.error){$('nlmsg').textContent=r.error;return;}
+  PRESETS=r.presets;fillPresetSel(n);$('presetName').value='';
+  $('nlmsg').textContent='已保存预设：'+n;}
+async function delPreset(){const n=$('presetSel').value;
+  if(!n){$('nlmsg').textContent='先选一个预设再删';return;}
+  const r=await post('/preset_delete',{name:n});PRESETS=r.presets;fillPresetSel();
+  $('nlmsg').textContent='已删除预设：'+n;}
+loadPresets();
+async function applyNl(){
+  const text=$('nl').value.trim(); if(!text)return;
+  $('nlmsg').textContent='理解中…';
+  const r=await post('/nl',{text:text,api_key:$('apikey').value.trim(),cur:curParams()});
+  if(r.error){$('nlmsg').textContent=r.error;return;}
+  const map={target:'target',paint_sec:'paint_sec',type_speed:'type_speed',
+    wait_sec:'wait_sec',last_wait_sec:'last_wait'};
+  for(const k in r.params){const el=$(map[k]);
+    if(el)el.value=(r.params[k]===null?'':r.params[k]);}
+  $('nlmsg').textContent=(r.engine==='claude'?'🤖 ':'⚙️ ')+r.summary;
+  $('nl').value='';
+}
+async function run(){
+  const d={src:$('src').value.trim(),target:$('target').value,
+    paint_sec:$('paint_sec').value,type_speed:$('type_speed').value,
+    wait_sec:$('wait_sec').value,last_wait:$('last_wait').value};
+  if(!d.src){alert('请先选择录屏文件');return;}
+  const r=await post('/run',d);
+  if(r.error){alert(r.error);return;}
+  $('go').disabled=true;$('go').textContent='剪辑中…';$('reveal').style.display='none';
+  seen=0;$('log').textContent='';
+  timer=setInterval(poll,700);
+}
+async function poll(){
+  const r=await (await fetch('/log?since='+seen)).json();
+  if(r.lines.length){$('log').textContent+=r.lines.join('\\n')+'\\n';
+    $('log').scrollTop=$('log').scrollHeight;seen=r.n;}
+  if(r.done){clearInterval(timer);$('go').disabled=false;$('go').textContent='开始剪辑';
+    if(r.ok)$('reveal').style.display='block';}
+}
+setInterval(()=>fetch('/ping',{method:'POST'}),2000);
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def do_GET(self):
+        if self.path == "/" or self.path.startswith("/index"):
+            body = PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/log"):
+            since = 0
+            if "since=" in self.path:
+                try:
+                    since = int(self.path.split("since=")[1])
+                except ValueError:
+                    pass
+            with LOCK:
+                self._json({"lines": STATE["lines"][since:],
+                            "n": len(STATE["lines"]), "done": STATE["done"],
+                            "ok": STATE["ok"]})
+        elif self.path == "/presets":
+            self._json({"presets": load_presets()})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if self.path == "/ping":
+            with LOCK:
+                STATE["last_ping"] = time.time()
+            self._json({"ok": True})
+        elif self.path == "/pick":
+            # native OS file picker that returns a real path (works in both the
+            # native-window and browser modes; a browser's file input cannot).
+            path = None
+            if sys.platform == "darwin":
+                r = subprocess.run(
+                    ["osascript", "-e",
+                     'POSIX path of (choose file with prompt "选择手机录屏"'
+                     ' of type {"public.movie"})'],
+                    capture_output=True, text=True)
+                path = r.stdout.strip() or None if r.returncode == 0 else None
+            elif sys.platform == "win32":
+                ps = ("Add-Type -AssemblyName System.Windows.Forms;"
+                      "$f=New-Object System.Windows.Forms.OpenFileDialog;"
+                      "$f.Filter='Videos|*.mp4;*.mov;*.m4v;*.MP4;*.MOV|All files|*.*';"
+                      "if($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+                      "{[Console]::Out.Write($f.FileName)}")
+                r = subprocess.run(
+                    ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                    capture_output=True, text=True)
+                path = r.stdout.strip() or None
+            self._json({"path": path})
+        elif self.path == "/run":
+            d = self._read()
+            src = d.get("src", "")
+            if not os.path.isfile(src):
+                self._json({"error": f"文件不存在: {src}"})
+                return
+            try:
+                target = float(d["target"]) if str(d.get("target", "")).strip() else None
+                args = _Args(target, float(d["paint_sec"]), float(d["type_speed"]),
+                             float(d["wait_sec"]), float(d["last_wait"]))
+            except (KeyError, ValueError):
+                self._json({"error": "参数必须是数字"})
+                return
+            with LOCK:
+                if STATE["busy"]:
+                    self._json({"error": "正在剪辑中"})
+                    return
+                STATE.update(busy=True, done=False, ok=False, out=None, lines=[])
+            threading.Thread(target=worker, args=(src, args), daemon=True).start()
+            self._json({"ok": True})
+        elif self.path == "/nl":
+            d = self._read()
+            text = (d.get("text") or "").strip()
+            if not text:
+                self._json({"error": "请输入指令"})
+                return
+            cur = d.get("cur") or {}
+
+            def f(key, default):
+                v = str(cur.get(key, "")).strip()
+                try:
+                    return float(v)
+                except ValueError:
+                    return default
+            args = _Args(f("target", None) if str(cur.get("target", "")).strip()
+                         else None, f("paint_sec", 1.67), f("type_speed", 9.0),
+                         f("wait_sec", 0.8), f("last_wait_sec", 0.8))
+            try:
+                overrides, summary, engine = nl.parse(text, d.get("api_key") or None)
+                nl.apply_overrides(args, overrides)
+            except Exception as e:
+                self._json({"error": f"解析失败: {e}"})
+                return
+            self._json({"params": {"target": args.target, "paint_sec": args.paint_sec,
+                                   "type_speed": args.type_speed, "wait_sec": args.wait_sec,
+                                   "last_wait_sec": args.last_wait_sec},
+                        "summary": summary, "engine": engine})
+        elif self.path == "/preset_save":
+            d = self._read()
+            name = (d.get("name") or "").strip()
+            if not name:
+                self._json({"error": "请填预设名"})
+                return
+            params = d.get("params") or {}
+            presets = load_presets()
+            presets[name] = {k: str(params.get(k, "")) for k in PRESET_KEYS}
+            save_presets(presets)
+            self._json({"presets": presets})
+        elif self.path == "/preset_delete":
+            name = (self._read().get("name") or "").strip()
+            presets = load_presets()
+            presets.pop(name, None)
+            save_presets(presets)
+            self._json({"presets": presets})
+        elif self.path == "/reveal":
+            with LOCK:
+                out = STATE["out"]
+            if out:
+                reveal(out)
+            self._json({"ok": True})
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def log_message(self, *a):  # silence request logging
+        pass
+
+
+def watchdog(srv):
+    """Browser mode: quit once the tab has been closed a while and nothing runs."""
+    while True:
+        time.sleep(5)
+        with LOCK:
+            idle = time.time() - STATE["last_ping"]
+            busy = STATE["busy"]
+        if idle > 90 and not busy:
+            os._exit(0)
+
+
+def run_gui():
+    # Local HTTP server carries the page + actions. On macOS a native WKWebView
+    # window (pywebview) displays it — a real desktop app window. On Windows /
+    # Linux we open the default browser (keeps packaging free of native GUI deps).
+    global WINDOW, WEBVIEW
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}/"
+    # wait until the server answers before showing anything (never loads blank)
+    import urllib.request
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(url, timeout=0.2).read()
+            break
+        except Exception:
+            time.sleep(0.1)
+    print(f"RosieCut running at {url}", flush=True)
+
+    if sys.platform == "darwin":
+        try:
+            import webview
+            WEBVIEW = webview
+            WINDOW = webview.create_window("RosieCut 自动剪辑", url,
+                                           width=720, height=820,
+                                           min_size=(560, 640))
+            webview.start()      # blocks until the window is closed
+            os._exit(0)          # closing the window quits the app
+        except Exception:
+            WINDOW = WEBVIEW = None
+
+    # browser mode (Windows/Linux, or native GUI unavailable)
+    import webbrowser
+    threading.Thread(target=watchdog, args=(srv,), daemon=True).start()
+    webbrowser.open(url)
+    srv.serve_forever()
+
+
+def main():
+    if "--cli" in sys.argv:
+        sys.argv = [sys.argv[0]] + [a for a in sys.argv[1:] if a != "--cli"]
+        rosiecut.main()
+    else:
+        run_gui()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,68 @@
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller pywebview pyobjc
+      - name: Build .app
+        run: pyinstaller --noconfirm RosieCut.spec
+      - name: Make DMG
+        run: |
+          mkdir stage
+          cp -R dist/RosieCut.app stage/
+          ln -s /Applications stage/Applications
+          hdiutil create -volname RosieCut -srcfolder stage -ov -format UDZO RosieCut-mac.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RosieCut-mac
+          path: RosieCut-mac.dmg
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: RosieCut-mac.dmg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+      - name: Build .exe
+        run: >
+          pyinstaller --noconfirm --windowed --onefile --name RosieCut
+          --icon RosieCut.ico --collect-all imageio_ffmpeg --hidden-import nl gui.py
+      - name: Rename
+        run: Rename-Item dist/RosieCut.exe RosieCut-win.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RosieCut-win
+          path: dist/RosieCut-win.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/RosieCut-win.exe
