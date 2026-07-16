@@ -46,7 +46,8 @@ def reveal(path):
     if sys.platform == "darwin":
         subprocess.run(["open", "-R", path])
     elif sys.platform == "win32":
-        subprocess.run(f'explorer /select,"{os.path.normpath(path)}"')
+        subprocess.run(f'explorer /select,"{os.path.normpath(path)}"',
+                       creationflags=rosiecut.NO_WINDOW)
     else:
         subprocess.run(["xdg-open", os.path.dirname(path)])
 
@@ -320,7 +321,8 @@ class Handler(BaseHTTPRequestHandler):
                       "{[Console]::Out.Write($f.FileName)}")
                 r = subprocess.run(
                     ["powershell", "-NoProfile", "-STA", "-Command", ps],
-                    capture_output=True, text=True)
+                    capture_output=True, text=True,
+                    creationflags=rosiecut.NO_WINDOW)
                 path = r.stdout.strip() or None
             self._json({"path": path})
         elif self.path == "/run":

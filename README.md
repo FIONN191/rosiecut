@@ -9,7 +9,8 @@
 到 [Releases 最新版](../../releases/latest) 下载，点了直接下：
 
 - **macOS** — `RosieCut-mac.dmg`：打开后把 RosieCut 拖进 Applications。首次运行右键 → 打开。
-- **Windows** — `RosieCut-win.exe`：双击即用（SmartScreen 拦截时点「更多信息 → 仍要运行」）。
+- **Windows** — `RosieCut-Setup-<版本>-win-x64.exe`：双击安装（SmartScreen 拦截时点
+  「更多信息 → 仍要运行」），装到当前用户、无需管理员权限，开始菜单里有 RosieCut，可正常卸载。
 
 两个都未签名。
 
@@ -46,7 +47,7 @@ macOS 是原生窗口；Windows 打开后在默认浏览器里操作（本地服
 ## 构建
 
 安装包由 GitHub Actions 云端构建（`.github/workflows/build.yml`）：macOS 打 `.dmg`、
-Windows 打 `.exe`，推送 `v*` 标签即自动发布到 Releases。
+Windows 打 Inno Setup 安装包（`installer.iss`），推送 `v*` 标签即自动发布到 Releases。
 
 本地（macOS）：`pip install -r requirements.txt pyinstaller pywebview pyobjc && pyinstaller --noconfirm RosieCut.spec`
 

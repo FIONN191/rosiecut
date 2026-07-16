@@ -29,6 +29,9 @@ try:
 except ImportError:
     FFMPEG = "ffmpeg"
 
+# packaged as a windowed app: children must not flash a console (no-op elsewhere)
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+
 KB_UP_THRESH = 150     # keyboard-zone mean brightness above this = keyboard up
 DIM_THRESH = 45        # whole-frame mean below this = dimmed "generating" state
 # NOTE: iPhone screen recordings are VFR (frames are dropped while the screen is
@@ -279,7 +282,9 @@ def render(path, segs, crop, out_path, out_fps=30):
            "-filter_complex", "".join(parts), "-map", "[out]",
            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
            "-pix_fmt", "yuv420p", "-an", out_path]
-    subprocess.run(cmd, check=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
+    if p.returncode:
+        raise RuntimeError(f"ffmpeg 失败 ({p.returncode}):\n{p.stderr.strip()[-2000:]}")
 
 
 # ---------------------------------------------------------------- main
