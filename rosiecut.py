@@ -261,6 +261,21 @@ def detect_crop(path, runs, fps, W, H):
     return cw, ch, x0, y0
 
 
+def upscale_warning(crop):
+    """Human-readable warning when the crop must be upscaled a lot (soft output).
+
+    The usual culprit is a screen recording that was recompressed in transit
+    (WeChat/QQ "send video" shrinks it hard); the pipeline then upscales the
+    crop to 1080 wide and the softness becomes obvious.
+    """
+    factor = OUT_W / crop[0]
+    if factor <= 1.15:
+        return None
+    return (f"⚠️ 裁剪宽度只有 {crop[0]}px，需要放大 {factor:.1f} 倍到 {OUT_W}px，成片会发糊。\n"
+            "   多半是录屏在传到这台电脑时被压缩了（微信/QQ 直接「发视频」会大幅压画质）。\n"
+            "   请把原录屏用「文件」方式发送（微信里选发送文件而不是视频），或用数据线/网盘/AirDrop 传。")
+
+
 # ---------------------------------------------------------------- render
 def render(path, segs, crop, out_path, out_fps=30):
     # Select frames by decoder number (VFR-safe: matches the sequential indices used
@@ -276,8 +291,8 @@ def render(path, segs, crop, out_path, out_fps=30):
             f"[s{i}]select='between(n\\,{s['a']}\\,{s['b'] - 1})',"
             f"setpts=N/{rate:.6f}/TB,fps={out_fps}[t{i}];")
     parts.append("".join(f"[t{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[cat];")
-    parts.append(f"[cat]crop={cw}:{ch}:{x0}:{y0},scale={OUT_W}:{OUT_H},"
-                 f"fps={out_fps}[out]")
+    parts.append(f"[cat]crop={cw}:{ch}:{x0}:{y0},scale={OUT_W}:{OUT_H}:"
+                 f"flags=lanczos,fps={out_fps}[out]")
     cmd = [FFMPEG, "-y", "-loglevel", "error", "-i", path,
            "-filter_complex", "".join(parts), "-map", "[out]",
            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
@@ -335,6 +350,9 @@ def main():
         crop = detect_crop(args.input, runs, fps, W, H)
     cw, ch, x0, y0 = crop
     print(f"\ncrop: {cw}x{ch}+{x0}+{y0}  ->  {OUT_W}x{OUT_H}@30fps")
+    warn = upscale_warning(crop)
+    if warn:
+        print(warn)
     render(args.input, segs, crop, out)
     print(f"done: {out}")
 

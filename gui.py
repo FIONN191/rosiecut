@@ -107,6 +107,7 @@ def worker(src, args):
 
         log(f"分析录屏（首次约 1-2 分钟）: {os.path.basename(src)}")
         metrics, fps, W, H, times = rosiecut.analyze(src, cache, log=log)
+        log(f"源分辨率: {W}×{H}")
         runs = rosiecut.classify(metrics, fps)
         segs = rosiecut.plan(runs, fps, args, times)
         total = sum(s["out"] for s in segs)
@@ -116,6 +117,9 @@ def worker(src, args):
                 f"  x{s['speed']:<6.2f} -> {s['out']:.2f}s")
         crop = rosiecut.detect_crop(src, runs, fps, W, H)
         log(f"裁剪: {crop[0]}x{crop[1]}+{crop[2]}+{crop[3]}，渲染中…")
+        warn = rosiecut.upscale_warning(crop)
+        if warn:
+            log(warn)
         rosiecut.render(src, segs, crop, out)
         log(f"✅ 完成: {out}")
         with LOCK:
