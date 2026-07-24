@@ -98,11 +98,12 @@ class _Args:
         self.last_wait_sec = last_wait_sec
 
 
-def worker(src, args):
+def worker(src, args, mode="natural"):
     try:
         base = os.path.splitext(os.path.basename(src))[0]
         out_dir = os.path.dirname(src)
-        out = os.path.join(out_dir, f"{base}_part1.mp4")
+        suffix = "_part1.mp4" if mode == "natural" else "_part1_广告.mp4"
+        out = os.path.join(out_dir, f"{base}{suffix}")
         cache = os.path.join(out_dir, f"{base}_metrics.npz")
 
         log(f"分析录屏（首次约 1-2 分钟）: {os.path.basename(src)}")
@@ -116,11 +117,19 @@ def worker(src, args):
             log(f"  {s['kind']:5s} {s['start']:7.2f}-{s['end']:7.2f}s"
                 f"  x{s['speed']:<6.2f} -> {s['out']:.2f}s")
         crop = rosiecut.detect_crop(src, runs, fps, W, H)
-        log(f"裁剪: {crop[0]}x{crop[1]}+{crop[2]}+{crop[3]}，渲染中…")
+        log(f"裁剪: {crop[0]}x{crop[1]}+{crop[2]}+{crop[3]}")
         warn = rosiecut.upscale_warning(crop)
         if warn:
             log(warn)
-        rosiecut.render(src, segs, crop, out)
+        dims = {}
+        if mode == "natural":
+            log("自然流版本：测量等待段压暗系数，替换为无 logo 画面…")
+            dims = rosiecut.measure_dim(src, segs, metrics)
+            log(f"  已替换 {len(dims)} 个等待段（fotor logo/进度条/文字已去除）")
+        else:
+            log("广告版本：保留 fotor logo 等待画面")
+        log("渲染中…")
+        rosiecut.render(src, segs, crop, out, dims=dims)
         log(f"✅ 完成: {out}")
         with LOCK:
             STATE.update(busy=False, done=True, ok=True, out=out)
@@ -162,6 +171,12 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .preset input{background:#1c1c1e;border:1px solid #333;color:#eee;
       border-radius:8px;padding:9px;font-size:13px}
  .preset button{padding:9px 12px;font-size:13px}
+ .mode{display:flex;gap:16px;align-items:center;margin-bottom:14px;
+      background:#1c1c1e;border:1px solid #333;border-radius:8px;padding:10px 12px}
+ .mode>span{font-size:13px;color:#aaa}
+ .mode label{font-size:13px;color:#eee;display:flex;align-items:center;gap:6px;
+      cursor:pointer}
+ .mode small{color:#888}
  details{margin-bottom:14px} summary{font-size:12px;color:#888;cursor:pointer}
  #apikey{width:100%;margin-top:8px}
 </style></head><body>
@@ -183,6 +198,13 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
   <input type="text" id="presetName" placeholder="预设名" style="width:96px">
   <button onclick="savePreset()">保存当前</button>
   <button onclick="delPreset()">删除</button>
+</div>
+<div class="mode">
+  <span>成片版本</span>
+  <label><input type="radio" name="mode" value="natural" checked>
+    自然流 <small>去掉 fotor logo/进度条/文字</small></label>
+  <label><input type="radio" name="mode" value="ad">
+    广告 <small>保留原画面</small></label>
 </div>
 <div class="opts">
   <label>目标时长(秒)<input id="target" value="" placeholder="自动"></label>
@@ -245,7 +267,8 @@ async function applyNl(){
 async function run(){
   const d={src:$('src').value.trim(),target:$('target').value,
     paint_sec:$('paint_sec').value,type_speed:$('type_speed').value,
-    wait_sec:$('wait_sec').value,last_wait:$('last_wait').value};
+    wait_sec:$('wait_sec').value,last_wait:$('last_wait').value,
+    mode:document.querySelector('input[name=mode]:checked').value};
   if(!d.src){alert('请先选择录屏文件');return;}
   const r=await post('/run',d);
   if(r.error){alert(r.error);return;}
@@ -342,12 +365,16 @@ class Handler(BaseHTTPRequestHandler):
             except (KeyError, ValueError):
                 self._json({"error": "参数必须是数字"})
                 return
+            mode = d.get("mode")
+            if mode not in ("natural", "ad"):
+                mode = "natural"
             with LOCK:
                 if STATE["busy"]:
                     self._json({"error": "正在剪辑中"})
                     return
                 STATE.update(busy=True, done=False, ok=False, out=None, lines=[])
-            threading.Thread(target=worker, args=(src, args), daemon=True).start()
+            threading.Thread(target=worker, args=(src, args, mode),
+                             daemon=True).start()
             self._json({"ok": True})
         elif self.path == "/nl":
             d = self._read()

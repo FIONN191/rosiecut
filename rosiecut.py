@@ -48,8 +48,16 @@ COUNTER_P95 = 70       # p95 brightness of the char-counter corner ("N/3000 | x"
                        # sheet is up (whatever its scroll state)
 TYPE_HEAD_TRIM_SEC = 0.25  # shave the input-box settle animation off typing runs
 MIN_STABLE_SEC = 0.35  # runs shorter than this are treated as transition -> dropped
+PH_SLIDE_DIFF = 2.0    # photo-zone diff above this near a typing run = the whole
+                       # layout sliding with the keyboard (photo shifts), not painting
+PH_SETTLE = 0.4        # contiguous walk from a typing-run edge: still settling
+                       # above this, calm below (the slide tail decays ~1.7->0.3)
+TYPE_GUARD_SEC = 1.0   # window before/after typing runs scanned for slide motion
+DIM_TRIM_FRAC = 0.85   # paint-run edge frames darker than this fraction of the run's
+                       # median brightness are the dim ramp into/out of "generating"
+DIM_TRIM_MAX_SEC = 0.6  # the ramp is short; never shave more than this per edge
 OUT_W, OUT_H = 1080, 1920
-CACHE_VERSION = 9
+CACHE_VERSION = 10
 
 
 # ---------------------------------------------------------------- analysis
@@ -73,6 +81,8 @@ def analyze(path, cache, log=print):
     gz = (slice(int(sh * 0.25), int(sh * 0.65)), slice(int(sw * 0.02), int(sw * 0.25)))
     # char-counter corner of the input box at its typing position ("N/3000 | x")
     ct = (slice(int(sh * 0.535), int(sh * 0.57)), slice(int(sw * 0.70), int(sw * 0.92)))
+    # photo zone: catches the whole layout sliding up/down with the keyboard
+    ph = (slice(int(sh * 0.08), int(sh * 0.60)), slice(int(sw * 0.05), int(sw * 0.95)))
     rows, times, prev, n = [], [], None, 0
     while True:
         t_ms = cap.get(cv2.CAP_PROP_POS_MSEC)  # real timestamp, before read advances it
@@ -83,11 +93,13 @@ def analyze(path, cache, log=print):
         small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_AREA)
         g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.int16)
         kb_diff = 0.0 if prev is None else float(np.abs(g - prev)[kb].mean())
+        ph_diff = 0.0 if prev is None else float(np.abs(g - prev)[ph].mean())
         z = small[gz].astype(np.int16)
         green = float(((z[..., 1] - np.maximum(z[..., 0], z[..., 2]) > 40)
                        & (z[..., 1] > 90)).sum())
         counter = float(np.percentile(g[ct], 95))
-        rows.append((float(g[kb].mean()), kb_diff, green, float(g.mean()), counter))
+        rows.append((float(g[kb].mean()), kb_diff, green, float(g.mean()), counter,
+                     ph_diff))
         prev = g
         n += 1
         if n % 2000 == 0:
@@ -106,7 +118,7 @@ def analyze(path, cache, log=print):
 
 # ---------------------------------------------------------------- classify
 def classify(metrics, fps):
-    kb_mean, kb_diff, green, all_mean, counter = metrics.T
+    kb_mean, kb_diff, green, all_mean, counter, ph_diff = metrics.T
     n = len(kb_mean)
     states = np.full(n, "trans", dtype=object)
     typing = kb_mean > KB_UP_THRESH
@@ -122,6 +134,39 @@ def classify(metrics, fps):
     dark = kb_mean <= KB_UP_THRESH
     states[dark & (all_mean < DIM_THRESH)] = "wait"
     states[dark & (all_mean >= DIM_THRESH) & (kb_mean < 60)] = "paint"
+
+    # keyboard rise/dismiss around typing: the whole layout slides with the
+    # keyboard, so near a typing stretch any photo- or keyboard-zone motion is
+    # the slide animation, not painting — the user isn't painting there
+    guard = int(TYPE_GUARD_SEC * fps)
+    moving = (kb_diff > KB_SLIDE_DIFF) | (ph_diff > PH_SLIDE_DIFF)
+    i = 0
+    while i < n:
+        if states[i] == "type":
+            j = i
+            while j < n and states[j] == "type":
+                j += 1
+            for k in range(max(i - guard, 0), i):
+                if moving[k] and states[k] != "type":
+                    states[k] = "trans"
+            for k in range(j, min(j + guard, n)):
+                if moving[k] and states[k] != "type":
+                    states[k] = "trans"
+            # the slide's decaying tail sits below PH_SLIDE_DIFF but still reads
+            # as a wobble at the cut: walk outward contiguously until truly calm
+            k = j
+            while (k < min(j + guard, n) and states[k] != "type"
+                   and (ph_diff[k] > PH_SETTLE or kb_diff[k] > KB_SLIDE_DIFF)):
+                states[k] = "trans"
+                k += 1
+            k = i - 1
+            while (k >= max(i - guard, 0) and states[k] != "type"
+                   and (ph_diff[k] > PH_SETTLE or kb_diff[k] > KB_SLIDE_DIFF)):
+                states[k] = "trans"
+                k -= 1
+            i = j
+        else:
+            i += 1
 
     # shave the input-box settle animation off the head of every typing stretch
     head = int(TYPE_HEAD_TRIM_SEC * fps)
@@ -143,9 +188,30 @@ def classify(metrics, fps):
             runs.append([s0, i0, i])
             s0, i0 = states[i], i
     runs.append([s0, i0, n])
-    # short runs are slide animations / flicker -> transition (dropped)
+    # paint-run edges darker than the run's median are the dim ramp into/out of
+    # the generating overlay -> shaved (they read as a brightness flicker at
+    # speed). Only next to a nearby wait run, and never deeper than the ramp
+    # could be — so legitimately dark content is left alone.
     min_frames = int(MIN_STABLE_SEC * fps)
-    return [(s, a, b) for s, a, b in runs if s != "trans" and (b - a) >= min_frames]
+    near = int(1.0 * fps)
+    limit = int(DIM_TRIM_MAX_SEC * fps)
+    cand = [[s, a, b] for s, a, b in runs if s != "trans"]
+    for i, r in enumerate(cand):
+        s, a, b = r
+        if s != "paint":
+            continue
+        med = float(np.median(all_mean[a:b]))
+        if i + 1 < len(cand) and cand[i + 1][0] == "wait" and cand[i + 1][1] - b < near:
+            stop = max(b - limit, a + 1)
+            while b > stop and all_mean[b - 1] < med * DIM_TRIM_FRAC:
+                b -= 1
+        if i and cand[i - 1][0] == "wait" and a - cand[i - 1][2] < near:
+            stop = min(a + limit, b - 1)
+            while a < stop and all_mean[a] < med * DIM_TRIM_FRAC:
+                a += 1
+        r[1], r[2] = a, b
+    # short runs are slide animations / flicker -> dropped
+    return [(s, a, b) for s, a, b in cand if (b - a) >= min_frames]
 
 
 # ---------------------------------------------------------------- plan
@@ -261,6 +327,71 @@ def detect_crop(path, runs, fps, W, H):
     return cw, ch, x0, y0
 
 
+# ------------------------------------------------- natural-mode wait cleanup
+# The generating screen = the editor frame the user just left, dimmed, plus the
+# fotor logo / progress bar / "Uploading..." overlay. The natural-flow version
+# must lose the overlay without touching brightness, geometry or the painted
+# smear — so each wait segment is replaced by the last stable pre-wait frame,
+# dimmed by the ratio measured from the real wait frames. Geometry is continuous
+# by construction (it IS the neighbouring frame), and the dim level matches
+# because it is measured, not assumed.
+
+def measure_dim(path, segs, metrics=None, log=print):
+    """For each wait segment: (pre_frame_index, measured dim ratio).
+
+    pre = the last bright, keyboard-down editor frame before the wait (found on
+    the metrics, so it works even when that moment was too short to survive as
+    its own segment). Ratio = median(wait_pixel / pre_pixel) over the top/bottom
+    bands of the frame, away from the centered logo/progress/text overlay.
+    """
+    wants = {}
+    for i, s in enumerate(segs):
+        if s["kind"] != "wait":
+            continue
+        pre = segs[i - 1]["b"] - 1 if i else max(s["a"] - 15, 0)
+        if metrics is not None:
+            kb_mean, all_mean = metrics[:, 0], metrics[:, 3]
+            prev_paint = next((p for p in reversed(segs[:i]) if p["kind"] == "paint"),
+                              None)
+            bright = (np.median(all_mean[prev_paint["a"]:prev_paint["b"]])
+                      if prev_paint else np.median(all_mean[all_mean > DIM_THRESH * 2])
+                      if (all_mean > DIM_THRESH * 2).any() else None)
+            if bright:
+                for k in range(s["a"] - 1, max(s["a"] - 200, 0), -1):
+                    if all_mean[k] >= bright * 0.9 and kb_mean[k] < 60:
+                        pre = k
+                        break
+        mid = (s["a"] + s["b"]) // 2
+        wants[i] = (pre, mid)
+    if not wants:
+        return {}
+    need = sorted({f for pm in wants.values() for f in pm})
+    frames, idx = {}, 0
+    cap = cv2.VideoCapture(path)
+    while idx <= need[-1]:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if idx in need:
+            frames[idx] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        idx += 1
+    cap.release()
+    dims = {}
+    for i, (pre, mid) in wants.items():
+        if pre not in frames or mid not in frames:
+            continue
+        H = frames[pre].shape[0]
+        # top band starts below the iOS status bar (it is NOT dimmed by the app)
+        band = np.r_[int(H * 0.08):int(H * 0.25), int(H * 0.82):H]
+        p, w = frames[pre][band], frames[mid][band]
+        mask = p > 30
+        if mask.sum() < 100:
+            continue
+        ratio = float(np.median(w[mask] / p[mask]))
+        dims[i] = (pre, min(max(ratio, 0.05), 1.0))
+    return dims
+
+
 def upscale_warning(crop):
     """Human-readable warning when the crop must be upscaled a lot (soft output).
 
@@ -277,19 +408,33 @@ def upscale_warning(crop):
 
 
 # ---------------------------------------------------------------- render
-def render(path, segs, crop, out_path, out_fps=30):
+def render(path, segs, crop, out_path, out_fps=30, dims=None):
     # Select frames by decoder number (VFR-safe: matches the sequential indices used
     # in analysis) and give each segment its own constant rate so it lasts exactly
     # 'out' seconds, independent of the source's variable timestamps.
+    # dims (natural mode): {seg_index: (pre_frame, ratio)} — those wait segments
+    # become the pre-wait frame dimmed in RGB (the round trip through gbrp keeps
+    # the stream's own colour matrix, so hue/saturation stay put) held for the
+    # segment's duration.
+    dims = dims or {}
     cw, ch, x0, y0 = crop
     n = len(segs)
     parts = [f"[0:v]split={n}" + "".join(f"[s{i}]" for i in range(n)) + ";"]
     for i, s in enumerate(segs):
+        if i in dims:
+            pre, r = dims[i]
+            F = max(int(round(s["out"] * out_fps)), 1)
+            parts.append(
+                f"[s{i}]select='eq(n\\,{pre})',format=gbrp,"
+                f"lutrgb=r=val*{r:.4f}:g=val*{r:.4f}:b=val*{r:.4f},"
+                f"format=yuv420p,loop=loop={F - 1}:size=1:start=0,"
+                f"setpts=N/{out_fps}/TB[t{i}];")
+            continue
         f = max(s["b"] - s["a"], 1)          # source frames in this segment
         rate = f / s["out"]                  # play them across 'out' seconds
         parts.append(
             f"[s{i}]select='between(n\\,{s['a']}\\,{s['b'] - 1})',"
-            f"setpts=N/{rate:.6f}/TB,fps={out_fps}[t{i}];")
+            f"setpts=N/{rate:.6f}/TB,fps={out_fps},format=yuv420p[t{i}];")
     parts.append("".join(f"[t{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[cat];")
     parts.append(f"[cat]crop={cw}:{ch}:{x0}:{y0},scale={OUT_W}:{OUT_H}:"
                  f"flags=lanczos,fps={out_fps}[out]")
@@ -322,12 +467,16 @@ def main():
                     help="output seconds for the final generating-wait (the ending beat)")
     ap.add_argument("--crop", default=None,
                     help="override crop window as W:H:X:Y (source pixels)")
+    ap.add_argument("--mode", choices=("natural", "ad"), default="natural",
+                    help="natural: replace generating-wait frames so the fotor "
+                         "logo/progress overlay disappears; ad: keep them as-is")
     ap.add_argument("--plan-only", action="store_true", help="print the plan, don't render")
     args = ap.parse_args()
 
     src_dir = os.path.dirname(os.path.abspath(args.input))
     base = os.path.splitext(os.path.basename(args.input))[0]
-    out = args.output or os.path.join(src_dir, f"{base}_part1.mp4")
+    suffix = "_part1.mp4" if args.mode == "natural" else "_part1_广告.mp4"
+    out = args.output or os.path.join(src_dir, f"{base}{suffix}")
     cache = os.path.join(src_dir, f"{base}_metrics.npz")
 
     metrics, fps, W, H, times = analyze(args.input, cache)
@@ -353,7 +502,12 @@ def main():
     warn = upscale_warning(crop)
     if warn:
         print(warn)
-    render(args.input, segs, crop, out)
+    dims = {}
+    if args.mode == "natural":
+        dims = measure_dim(args.input, segs, metrics)
+        print(f"natural mode: {len(dims)} wait segment(s) replaced "
+              f"(ratios {', '.join(f'{r:.2f}' for _, r in dims.values()) or '-'})")
+    render(args.input, segs, crop, out, dims=dims)
     print(f"done: {out}")
 
 
