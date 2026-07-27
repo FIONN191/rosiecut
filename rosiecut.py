@@ -18,7 +18,9 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
+import sys
 
 import cv2
 import numpy as np
@@ -58,6 +60,73 @@ DIM_TRIM_FRAC = 0.85   # paint-run edge frames darker than this fraction of the 
 DIM_TRIM_MAX_SEC = 0.6  # the ramp is short; never shave more than this per edge
 OUT_W, OUT_H = 1080, 1920
 CACHE_VERSION = 10
+
+# ---- overlay assets for the natural-flow version -------------------------
+# Both are authored square and are laid in scaled to the full output width, so
+# the author's framing inside the square decides where the content lands:
+#   precomp   - own loading animation (alpha), content centered -> frame centre
+#   watermark - fotor logo on pure black, content at the square's bottom ->
+#               square's bottom edge aligned to the frame bottom
+PRECOMP_NAME = "预合成 1.mov"
+WATERMARK_NAME = "FOTOR水印裁剪过.mov"
+PRECOMP_Y = (OUT_H - OUT_W) // 2
+WATERMARK_Y = OUT_H - OUT_W
+# author's material folder: makes the assets resolve with no setup on that Mac
+MATERIAL_DIR = ("/Volumes/SN580 1TB Media/运营内容/海外运营/rosiediary_ai/素材")
+
+
+def app_support_dir():
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "RosieCut")
+
+
+def find_asset(name, override=None):
+    """Locate an overlay asset: explicit path, then the usual drop folders."""
+    if override:
+        return override if os.path.isfile(override) else None
+    exe_dir = os.path.dirname(os.path.abspath(
+        sys.executable if getattr(sys, "frozen", False) else __file__))
+    for d in (os.path.join(app_support_dir(), "assets"),
+              os.path.join(exe_dir, "assets"),
+              os.path.join(getattr(sys, "_MEIPASS", exe_dir), "assets"),
+              MATERIAL_DIR):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def probe_range(path):
+    """'pc' (full) or 'tv' (limited) colour range of a file, None if unknown.
+
+    Overlay assets are usually tv-range; mixing them in makes ffmpeg convert the
+    BASE to tv, which shifts every level in the picture. Knowing the source's
+    range lets us convert the overlays instead and pin the output.
+    """
+    r = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
+    m = re.search(r"Video:.*?,\s(yuvj?[0-9a-z]+)\(([a-z0-9]+)", r.stderr)
+    if not m:
+        return None
+    if m.group(2) in ("pc", "tv"):
+        return m.group(2)
+    return "pc" if m.group(1).startswith("yuvj") else None
+
+
+def asset_duration(path):
+    """Seconds, read off the ffmpeg header (works for ProRes 4444 too)."""
+    r = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
+    m = re.search(r"Duration: (\d+):(\d+):(\d+\.?\d*)", r.stderr)
+    if not m:
+        raise RuntimeError(f"读不出素材时长: {path}")
+    h, mm, s = m.groups()
+    return int(h) * 3600 + int(mm) * 60 + float(s)
 
 
 # ---------------------------------------------------------------- analysis
@@ -408,7 +477,8 @@ def upscale_warning(crop):
 
 
 # ---------------------------------------------------------------- render
-def render(path, segs, crop, out_path, out_fps=30, dims=None):
+def render(path, segs, crop, out_path, out_fps=30, dims=None,
+           precomp=None, watermark=None):
     # Select frames by decoder number (VFR-safe: matches the sequential indices used
     # in analysis) and give each segment its own constant rate so it lasts exactly
     # 'out' seconds, independent of the source's variable timestamps.
@@ -419,7 +489,30 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None):
     dims = dims or {}
     cw, ch, x0, y0 = crop
     n = len(segs)
+    # Overlay layers ride along on the wait segments themselves (before concat),
+    # placed in SOURCE pixels so the later crop+scale maps them exactly to the
+    # intended output spot — no cumulative-timing drift, no separate pass. The
+    # crop is 9:16 like the output, so a square asset stays square.
+    ov_idx = sorted(dims)
+    lay = {}                             # ffmpeg input index per asset
+    inputs = [path]
+    if precomp and ov_idx:
+        lay["p"] = len(inputs)
+        inputs.append(precomp)
+    if watermark and ov_idx:
+        lay["w"] = len(inputs)
+        inputs.append(watermark)
+    src_y = lambda oy: y0 + int(round(oy * cw / OUT_W))
+    # keep the base untouched: bend the overlays to ITS colour range, not vice versa
+    rng = probe_range(path) if lay else None
+    to_base = f",scale=out_range={rng}" if rng else ""
     parts = [f"[0:v]split={n}" + "".join(f"[s{i}]" for i in range(n)) + ";"]
+    if "p" in lay:
+        parts.append(f"[{lay['p']}:v]split={len(ov_idx)}"
+                     + "".join(f"[p{i}]" for i in ov_idx) + ";")
+        p_dur = asset_duration(precomp)
+    if "w" in lay:
+        w_dur = asset_duration(watermark)
     for i, s in enumerate(segs):
         if i in dims:
             pre, r = dims[i]
@@ -428,7 +521,35 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None):
                 f"[s{i}]select='eq(n\\,{pre})',format=gbrp,"
                 f"lutrgb=r=val*{r:.4f}:g=val*{r:.4f}:b=val*{r:.4f},"
                 f"format=yuv420p,loop=loop={F - 1}:size=1:start=0,"
-                f"setpts=N/{out_fps}/TB[t{i}];")
+                f"setpts=N/{out_fps}/TB[b{i}];")
+            cur = f"b{i}"
+            if "p" in lay:
+                # the asset plays its whole animation across exactly this beat
+                f = (F / out_fps) / p_dur
+                parts.append(
+                    f"[p{i}]scale={cw}:-1,setpts=PTS*{f:.6f},fps={out_fps},"
+                    f"tpad=stop_mode=clone:stop_duration=0.2,"
+                    f"format=yuva420p{to_base}[po{i}];")
+                parts.append(
+                    f"[{cur}][po{i}]overlay={x0}:{src_y(PRECOMP_Y)}:"
+                    f"shortest=0:repeatlast=0:eof_action=pass[bp{i}];")
+                cur = f"bp{i}"
+            if "w" in lay and i == ov_idx[-1]:
+                # black-background logo: alpha from the brightest channel, so
+                # only the logo itself is drawn and the picture is untouched
+                f = (F / out_fps) / w_dur
+                parts.append(
+                    f"[{lay['w']}:v]scale={cw}:-1,format=rgba,"
+                    f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
+                    f"a='max(max(r(X,Y),g(X,Y)),b(X,Y))',"
+                    f"setpts=PTS*{f:.6f},fps={out_fps},"
+                    f"tpad=stop_mode=clone:stop_duration=0.2,"
+                    f"format=yuva420p{to_base}[wo];")
+                parts.append(
+                    f"[{cur}][wo]overlay={x0}:{src_y(WATERMARK_Y)}:"
+                    f"shortest=0:repeatlast=0:eof_action=pass[bw{i}];")
+                cur = f"bw{i}"
+            parts.append(f"[{cur}]null[t{i}];")
             continue
         f = max(s["b"] - s["a"], 1)          # source frames in this segment
         rate = f / s["out"]                  # play them across 'out' seconds
@@ -438,10 +559,15 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None):
     parts.append("".join(f"[t{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[cat];")
     parts.append(f"[cat]crop={cw}:{ch}:{x0}:{y0},scale={OUT_W}:{OUT_H}:"
                  f"flags=lanczos,fps={out_fps}[out]")
-    cmd = [FFMPEG, "-y", "-loglevel", "error", "-i", path,
-           "-filter_complex", "".join(parts), "-map", "[out]",
-           "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-           "-pix_fmt", "yuv420p", "-an", out_path]
+    cmd = [FFMPEG, "-y", "-loglevel", "error"]
+    for src in inputs:
+        cmd += ["-i", src]
+    cmd += ["-filter_complex", "".join(parts), "-map", "[out]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-an"]
+    if rng:
+        cmd += ["-color_range", rng]
+    cmd += [out_path]
     p = subprocess.run(cmd, capture_output=True, text=True, creationflags=NO_WINDOW)
     if p.returncode:
         raise RuntimeError(f"ffmpeg 失败 ({p.returncode}):\n{p.stderr.strip()[-2000:]}")
@@ -470,6 +596,11 @@ def main():
     ap.add_argument("--mode", choices=("natural", "ad"), default="natural",
                     help="natural: replace generating-wait frames so the fotor "
                          "logo/progress overlay disappears; ad: keep them as-is")
+    ap.add_argument("--no-overlay", action="store_true",
+                    help="natural mode: don't lay the pre-comp loading animation "
+                         "over the wait beats / the fotor watermark over the last one")
+    ap.add_argument("--precomp", default=None, help="override pre-comp asset path")
+    ap.add_argument("--watermark", default=None, help="override watermark asset path")
     ap.add_argument("--plan-only", action="store_true", help="print the plan, don't render")
     args = ap.parse_args()
 
@@ -502,12 +633,18 @@ def main():
     warn = upscale_warning(crop)
     if warn:
         print(warn)
-    dims = {}
+    dims, precomp, watermark = {}, None, None
     if args.mode == "natural":
         dims = measure_dim(args.input, segs, metrics)
         print(f"natural mode: {len(dims)} wait segment(s) replaced "
               f"(ratios {', '.join(f'{r:.2f}' for _, r in dims.values()) or '-'})")
-    render(args.input, segs, crop, out, dims=dims)
+        if not args.no_overlay:
+            precomp = find_asset(PRECOMP_NAME, args.precomp)
+            watermark = find_asset(WATERMARK_NAME, args.watermark)
+            print(f"overlay: precomp {precomp or '未找到（跳过）'}")
+            print(f"         watermark {watermark or '未找到（跳过）'}")
+    render(args.input, segs, crop, out, dims=dims, precomp=precomp,
+           watermark=watermark)
     print(f"done: {out}")
 
 

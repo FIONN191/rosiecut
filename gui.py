@@ -31,14 +31,7 @@ LOCK = threading.Lock()
 PRESET_KEYS = ("target", "paint_sec", "type_speed", "wait_sec", "last_wait")
 
 
-def app_support_dir():
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA") or os.path.expanduser("~")
-    elif sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Application Support")
-    else:
-        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    return os.path.join(base, "RosieCut")
+app_support_dir = rosiecut.app_support_dir
 
 
 def reveal(path):
@@ -54,6 +47,7 @@ def reveal(path):
 
 PRESET_DIR = app_support_dir()
 PRESET_PATH = os.path.join(PRESET_DIR, "presets.json")
+ASSETS_PATH = os.path.join(PRESET_DIR, "assets.json")
 WINDOW = None      # pywebview window (native mac); None in browser mode
 WEBVIEW = None     # the webview module, when a native window is used
 DEFAULT_PRESETS = {
@@ -84,6 +78,27 @@ def save_presets(d):
         json.dump(d, f, ensure_ascii=False, indent=1)
 
 
+ASSET_KINDS = {"precomp": ("预合成动画", rosiecut.PRECOMP_NAME),
+               "watermark": ("fotor 水印", rosiecut.WATERMARK_NAME)}
+
+
+def load_asset_overrides():
+    try:
+        with open(ASSETS_PATH) as f:
+            d = json.load(f)
+            return {k: v for k, v in d.items() if k in ASSET_KINDS and v}
+    except Exception:
+        return {}
+
+
+def resolve_assets():
+    """{kind: {label, path or None}} — saved override first, then drop folders."""
+    over = load_asset_overrides()
+    return {k: {"label": label,
+                "path": rosiecut.find_asset(name, over.get(k))}
+            for k, (label, name) in ASSET_KINDS.items()}
+
+
 def log(msg):
     with LOCK:
         STATE["lines"].append(str(msg))
@@ -98,7 +113,7 @@ class _Args:
         self.last_wait_sec = last_wait_sec
 
 
-def worker(src, args, mode="natural"):
+def worker(src, args, mode="natural", overlay=True):
     try:
         base = os.path.splitext(os.path.basename(src))[0]
         out_dir = os.path.dirname(src)
@@ -121,15 +136,27 @@ def worker(src, args, mode="natural"):
         warn = rosiecut.upscale_warning(crop)
         if warn:
             log(warn)
-        dims = {}
+        dims, precomp, watermark = {}, None, None
         if mode == "natural":
             log("自然流版本：测量等待段压暗系数，替换为无 logo 画面…")
             dims = rosiecut.measure_dim(src, segs, metrics)
             log(f"  已替换 {len(dims)} 个等待段（fotor logo/进度条/文字已去除）")
+            if overlay:
+                a = resolve_assets()
+                precomp, watermark = a["precomp"]["path"], a["watermark"]["path"]
+                for kind in ("precomp", "watermark"):
+                    p = a[kind]["path"]
+                    log(f"  {a[kind]['label']}: "
+                        + (os.path.basename(p) if p else "未找到，跳过叠加"))
+                if precomp:
+                    log("  预合成动画铺在每个等待节拍（时长与节拍一致）")
+                if watermark:
+                    log("  fotor 水印加在最后一个等待节拍")
         else:
             log("广告版本：保留 fotor logo 等待画面")
         log("渲染中…")
-        rosiecut.render(src, segs, crop, out, dims=dims)
+        rosiecut.render(src, segs, crop, out, dims=dims, precomp=precomp,
+                        watermark=watermark)
         log(f"✅ 完成: {out}")
         with LOCK:
             STATE.update(busy=False, done=True, ok=True, out=out)
@@ -177,6 +204,15 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .mode label{font-size:13px;color:#eee;display:flex;align-items:center;gap:6px;
       cursor:pointer}
  .mode small{color:#888}
+ .ov{background:#1c1c1e;border:1px solid #333;border-radius:8px;padding:10px 12px;
+      margin-bottom:14px}
+ .ov>label{font-size:13px;color:#eee;display:flex;align-items:center;gap:6px;
+      cursor:pointer}
+ .ov .paths{margin:8px 0 0 22px;font-size:12px;color:#888}
+ .ov .paths div{display:flex;align-items:center;gap:8px;margin-top:5px}
+ .ov .paths span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .ov .paths button{padding:4px 8px;font-size:11px}
+ .ov.off{opacity:.45}
  details{margin-bottom:14px} summary{font-size:12px;color:#888;cursor:pointer}
  #apikey{width:100%;margin-top:8px}
 </style></head><body>
@@ -201,10 +237,15 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 </div>
 <div class="mode">
   <span>成片版本</span>
-  <label><input type="radio" name="mode" value="natural" checked>
+  <label><input type="radio" name="mode" value="natural" checked onchange="syncOv()">
     自然流 <small>去掉 fotor logo/进度条/文字</small></label>
-  <label><input type="radio" name="mode" value="ad">
+  <label><input type="radio" name="mode" value="ad" onchange="syncOv()">
     广告 <small>保留原画面</small></label>
+</div>
+<div class="ov" id="ovbox">
+  <label><input type="checkbox" id="overlay" checked onchange="syncOv()">
+    叠加预合成动画 + fotor 水印 <small>（仅自然流：动画铺每个等待节拍，水印加在最后一拍）</small></label>
+  <div class="paths" id="ovpaths"></div>
 </div>
 <div class="opts">
   <label>目标时长(秒)<input id="target" value="" placeholder="自动"></label>
@@ -252,6 +293,25 @@ async function delPreset(){const n=$('presetSel').value;
   const r=await post('/preset_delete',{name:n});PRESETS=r.presets;fillPresetSel();
   $('nlmsg').textContent='已删除预设：'+n;}
 loadPresets();
+let ASSETS={};
+function isNatural(){return document.querySelector('input[name=mode]:checked').value==='natural';}
+function renderAssets(){
+  const box=$('ovpaths');box.innerHTML='';
+  for(const k in ASSETS){const a=ASSETS[k];
+    const row=document.createElement('div');
+    const ok=!!a.path;
+    row.innerHTML='<span>'+(ok?'✓ ':'✗ ')+a.label+'：'+(ok?a.path:'未找到')+'</span>';
+    const b=document.createElement('button');b.textContent='选择…';
+    b.onclick=async()=>{const r=await post('/asset_pick',{kind:k});
+      if(r.assets){ASSETS=r.assets;renderAssets();}};
+    row.appendChild(b);box.appendChild(row);}
+}
+async function loadAssets(){const r=await (await fetch('/assets')).json();
+  ASSETS=r.assets||{};renderAssets();}
+function syncOv(){const nat=isNatural();
+  $('overlay').disabled=!nat;
+  $('ovbox').classList.toggle('off',!nat||!$('overlay').checked);}
+loadAssets();syncOv();
 async function applyNl(){
   const text=$('nl').value.trim(); if(!text)return;
   $('nlmsg').textContent='理解中…';
@@ -268,7 +328,8 @@ async function run(){
   const d={src:$('src').value.trim(),target:$('target').value,
     paint_sec:$('paint_sec').value,type_speed:$('type_speed').value,
     wait_sec:$('wait_sec').value,last_wait:$('last_wait').value,
-    mode:document.querySelector('input[name=mode]:checked').value};
+    mode:document.querySelector('input[name=mode]:checked').value,
+    overlay:$('overlay').checked};
   if(!d.src){alert('请先选择录屏文件');return;}
   const r=await post('/run',d);
   if(r.error){alert(r.error);return;}
@@ -285,6 +346,32 @@ async function poll(){
 }
 setInterval(()=>fetch('/ping',{method:'POST'}),2000);
 </script></body></html>"""
+
+
+def pick_movie(prompt):
+    """Native OS file picker returning a real path (a browser's file input can't).
+
+    Works in both the native-window and browser modes.
+    """
+    if sys.platform == "darwin":
+        r = subprocess.run(
+            ["osascript", "-e",
+             f'POSIX path of (choose file with prompt "{prompt}"'
+             ' of type {"public.movie"})'],
+            capture_output=True, text=True)
+        return r.stdout.strip() or None if r.returncode == 0 else None
+    if sys.platform == "win32":
+        ps = ("Add-Type -AssemblyName System.Windows.Forms;"
+              "$f=New-Object System.Windows.Forms.OpenFileDialog;"
+              f"$f.Title='{prompt}';"
+              "$f.Filter='Videos|*.mp4;*.mov;*.m4v;*.MP4;*.MOV|All files|*.*';"
+              "if($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
+              "{[Console]::Out.Write($f.FileName)}")
+        r = subprocess.run(["powershell", "-NoProfile", "-STA", "-Command", ps],
+                           capture_output=True, text=True,
+                           creationflags=rosiecut.NO_WINDOW)
+        return r.stdout.strip() or None
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -321,6 +408,8 @@ class Handler(BaseHTTPRequestHandler):
                             "ok": STATE["ok"]})
         elif self.path == "/presets":
             self._json({"presets": load_presets()})
+        elif self.path == "/assets":
+            self._json({"assets": resolve_assets()})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -329,29 +418,21 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 STATE["last_ping"] = time.time()
             self._json({"ok": True})
+        elif self.path == "/asset_pick":
+            kind = (self._read().get("kind") or "").strip()
+            if kind not in ASSET_KINDS:
+                self._json({"error": "未知素材"})
+                return
+            path = pick_movie(f"选择{ASSET_KINDS[kind][0]}素材")
+            if path:
+                over = load_asset_overrides()
+                over[kind] = path
+                os.makedirs(PRESET_DIR, exist_ok=True)
+                with open(ASSETS_PATH, "w") as f:
+                    json.dump(over, f, ensure_ascii=False, indent=1)
+            self._json({"assets": resolve_assets()})
         elif self.path == "/pick":
-            # native OS file picker that returns a real path (works in both the
-            # native-window and browser modes; a browser's file input cannot).
-            path = None
-            if sys.platform == "darwin":
-                r = subprocess.run(
-                    ["osascript", "-e",
-                     'POSIX path of (choose file with prompt "选择手机录屏"'
-                     ' of type {"public.movie"})'],
-                    capture_output=True, text=True)
-                path = r.stdout.strip() or None if r.returncode == 0 else None
-            elif sys.platform == "win32":
-                ps = ("Add-Type -AssemblyName System.Windows.Forms;"
-                      "$f=New-Object System.Windows.Forms.OpenFileDialog;"
-                      "$f.Filter='Videos|*.mp4;*.mov;*.m4v;*.MP4;*.MOV|All files|*.*';"
-                      "if($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)"
-                      "{[Console]::Out.Write($f.FileName)}")
-                r = subprocess.run(
-                    ["powershell", "-NoProfile", "-STA", "-Command", ps],
-                    capture_output=True, text=True,
-                    creationflags=rosiecut.NO_WINDOW)
-                path = r.stdout.strip() or None
-            self._json({"path": path})
+            self._json({"path": pick_movie("选择手机录屏")})
         elif self.path == "/run":
             d = self._read()
             src = d.get("src", "")
@@ -373,7 +454,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "正在剪辑中"})
                     return
                 STATE.update(busy=True, done=False, ok=False, out=None, lines=[])
-            threading.Thread(target=worker, args=(src, args, mode),
+            threading.Thread(target=worker,
+                             args=(src, args, mode, bool(d.get("overlay", True))),
                              daemon=True).start()
             self._json({"ok": True})
         elif self.path == "/nl":
