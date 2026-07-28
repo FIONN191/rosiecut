@@ -69,11 +69,13 @@ CACHE_VERSION = 10
 #               square's bottom edge aligned to the frame bottom
 PRECOMP_NAME = "预合成 1.mov"
 WATERMARK_NAME = "FOTOR水印裁剪过.mov"
-# how wide the artwork itself is drawn, in % of the output width (the asset's
-# own transparent/black padding is measured away first, see content_bbox)
-PRECOMP_PCT = 26.0
-WATERMARK_PCT = 32.0
-WATERMARK_BOTTOM_PCT = 5.0   # gap from the artwork's bottom to the frame bottom
+# How wide the artwork itself is drawn, in % of the output width (the asset's own
+# transparent/black padding is measured away first, see content_bbox). Both land
+# dead centre. Defaults match the hand-built reference edit: there the pre-comp
+# sat at scale 0.2 on a 1170-wide canvas (=13.7% of the width for the asset frame,
+# 7.4% for the artwork inside it) and the fotor lockup at scale 1.79 (=62%).
+PRECOMP_PCT = 7.4
+WATERMARK_PCT = 62.0
 # author's material folder: makes the assets resolve with no setup on that Mac
 MATERIAL_DIR = ("/Volumes/SN580 1TB Media/运营内容/海外运营/rosiediary_ai/素材")
 
@@ -153,6 +155,17 @@ def content_bbox(path, use_alpha):
         return 0.0, 0.0, 1.0, 1.0
     return (xs.min() / 160, ys.min() / 160,
             (xs.max() + 1) / 160, (ys.max() + 1) / 160)
+
+
+ALPHA_FMTS = ("yuva", "argb", "rgba", "abgr", "bgra", "gbrap", "ya8", "ya16")
+
+
+def has_alpha(path):
+    """Does the asset carry a real alpha channel (vs. artwork on black)?"""
+    r = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True,
+                       creationflags=NO_WINDOW)
+    m = re.search(r"Video: .*?, (\w+)", r.stderr)
+    return bool(m) and m.group(1).startswith(ALPHA_FMTS)
 
 
 def asset_duration(path):
@@ -531,13 +544,17 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None,
     # placed in SOURCE pixels so the later crop+scale maps them exactly to the
     # intended output spot — no cumulative-timing drift, no separate pass. The
     # crop is 9:16 like the output, so a square asset stays square.
+    # The ending beat carries the fotor lockup alone; every earlier beat gets the
+    # pre-comp loading animation (that is how the hand-built edit reads).
     ov_idx = sorted(dims)
+    p_idx = ov_idx[:-1]
+    w_idx = ov_idx[-1] if ov_idx else None
     lay = {}                             # ffmpeg input index per asset
     inputs = [path]
-    if precomp and ov_idx:
+    if precomp and p_idx:
         lay["p"] = len(inputs)
         inputs.append(precomp)
-    if watermark and ov_idx:
+    if watermark and w_idx is not None:
         lay["w"] = len(inputs)
         inputs.append(watermark)
     # keep the base untouched: bend the overlays to ITS colour range, not vice versa
@@ -545,29 +562,39 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None,
     to_base = f",scale=out_range={rng}" if rng else ""
     k = cw / OUT_W                       # output pixels -> source pixels
 
-    def place(asset, pct, use_alpha, anchor):
-        """(scaled width, x, y) in SOURCE pixels for an overlay layer.
+    def place(asset, pct, use_alpha):
+        """(scaled width, x, y) in SOURCE pixels to draw the artwork centred.
 
-        Sizing and anchoring are done on the artwork, not on the asset frame,
-        then mapped into the source so the later crop+scale lands it exactly.
+        Sizing and centring are done on the artwork, not on the asset frame (the
+        padding around it differs per asset), then mapped into the source so the
+        later crop+scale lands it exactly.
         """
         bx0, by0, bx1, by1 = content_bbox(asset, use_alpha)
         s = (pct / 100 * OUT_W) / max(bx1 - bx0, 1e-6)   # asset width in output px
-        cx, cy = (bx0 + bx1) / 2 * s, (by0 + by1) / 2 * s
-        ox = OUT_W / 2 - cx
-        oy = ((OUT_H / 2 - cy) if anchor == "center"
-              else OUT_H * (1 - WATERMARK_BOTTOM_PCT / 100) - by1 * s)
+        ox = OUT_W / 2 - (bx0 + bx1) / 2 * s
+        oy = OUT_H / 2 - (by0 + by1) / 2 * s
         w = max(int(round(s * k)) // 2 * 2, 2)
         return w, x0 + int(round(ox * k)), y0 + int(round(oy * k))
+    def keyed(alpha):
+        """Filter bit that leaves a usable alpha channel on an overlay stream.
+
+        Assets that carry real alpha are used as authored; artwork sitting on
+        pure black gets its alpha from the brightest channel, so only the artwork
+        is drawn and the picture underneath stays untouched.
+        """
+        return "" if alpha else ("format=rgba,geq=r='r(X,Y)':g='g(X,Y)':"
+                                 "b='b(X,Y)':a='max(max(r(X,Y),g(X,Y)),b(X,Y))',")
     parts = [f"[0:v]split={n}" + "".join(f"[s{i}]" for i in range(n)) + ";"]
     if "p" in lay:
-        parts.append(f"[{lay['p']}:v]split={len(ov_idx)}"
-                     + "".join(f"[p{i}]" for i in ov_idx) + ";")
+        parts.append(f"[{lay['p']}:v]split={len(p_idx)}"
+                     + "".join(f"[p{i}]" for i in p_idx) + ";")
         p_dur = asset_duration(precomp)
-        p_w, p_x, p_y = place(precomp, precomp_pct, True, "center")
+        p_alpha = has_alpha(precomp)
+        p_w, p_x, p_y = place(precomp, precomp_pct, p_alpha)
     if "w" in lay:
         w_dur = asset_duration(watermark)
-        w_w, w_x, w_y = place(watermark, watermark_pct, False, "bottom")
+        w_alpha = has_alpha(watermark)
+        w_w, w_x, w_y = place(watermark, watermark_pct, w_alpha)
     for i, s in enumerate(segs):
         if i in dims:
             pre, r = dims[i]
@@ -578,25 +605,22 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None,
                 f"format=yuv420p,loop=loop={F - 1}:size=1:start=0,"
                 f"setpts=N/{out_fps}/TB[b{i}];")
             cur = f"b{i}"
-            if "p" in lay:
+            if "p" in lay and i in p_idx:
                 # the asset plays its whole animation across exactly this beat
                 f = (F / out_fps) / p_dur
                 parts.append(
-                    f"[p{i}]scale={p_w}:-1,setpts=PTS*{f:.6f},fps={out_fps},"
+                    f"[p{i}]scale={p_w}:-1,{keyed(p_alpha)}"
+                    f"setpts=PTS*{f:.6f},fps={out_fps},"
                     f"tpad=stop_mode=clone:stop_duration=0.2,"
                     f"format=yuva420p{to_base}[po{i}];")
                 parts.append(
                     f"[{cur}][po{i}]overlay={p_x}:{p_y}:"
                     f"shortest=0:repeatlast=0:eof_action=pass[bp{i}];")
                 cur = f"bp{i}"
-            if "w" in lay and i == ov_idx[-1]:
-                # black-background logo: alpha from the brightest channel, so
-                # only the logo itself is drawn and the picture is untouched
+            if "w" in lay and i == w_idx:
                 f = (F / out_fps) / w_dur
                 parts.append(
-                    f"[{lay['w']}:v]scale={w_w}:-1,format=rgba,"
-                    f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
-                    f"a='max(max(r(X,Y),g(X,Y)),b(X,Y))',"
+                    f"[{lay['w']}:v]scale={w_w}:-1,{keyed(w_alpha)}"
                     f"setpts=PTS*{f:.6f},fps={out_fps},"
                     f"tpad=stop_mode=clone:stop_duration=0.2,"
                     f"format=yuva420p{to_base}[wo];")

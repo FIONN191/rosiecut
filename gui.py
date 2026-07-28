@@ -183,10 +183,10 @@ def worker(src, args, mode="natural", overlay=True, sizes=None):
                     log(f"  {a[kind]['label']}: "
                         + (os.path.basename(p) if p else "未找到，跳过叠加"))
                 if precomp:
-                    log(f"  预合成动画铺在每个等待节拍（时长与节拍一致，"
+                    log(f"  预合成动画铺在除末拍外的等待节拍、居中（时长与节拍一致，"
                         f"宽度 {sz['precomp']:.0f}% 画面宽）")
                 if watermark:
-                    log(f"  fotor 水印加在最后一个等待节拍（宽度 "
+                    log(f"  最后一个等待节拍只放 fotor 水印、居中（宽度 "
                         f"{sz['watermark']:.0f}% 画面宽）")
         else:
             log("广告版本：保留 fotor logo 等待画面")
@@ -287,7 +287,7 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 </div>
 <div class="ov" id="ovbox">
   <label><input type="checkbox" id="overlay" checked onchange="syncOv()">
-    叠加预合成动画 + fotor 水印 <small>（仅自然流：动画铺每个等待节拍，水印加在最后一拍）</small></label>
+    叠加预合成动画 + fotor 水印 <small>（仅自然流：动画铺在除末拍外的等待节拍，末拍只放水印，都居中）</small></label>
   <div class="sizes">
     <label>动画大小<input id="precomp_size" value="26">%</label>
     <label>水印大小<input id="watermark_size" value="32">%</label>
