@@ -91,6 +91,38 @@ def load_asset_overrides():
         return {}
 
 
+def load_sizes():
+    """Overlay artwork widths (% of frame width), remembered between runs."""
+    sz = {"precomp": rosiecut.PRECOMP_PCT, "watermark": rosiecut.WATERMARK_PCT}
+    try:
+        with open(ASSETS_PATH) as f:
+            d = (json.load(f) or {}).get("sizes") or {}
+        for k in sz:
+            v = float(d.get(k, sz[k]))
+            if 1 <= v <= 100:
+                sz[k] = v
+    except Exception:
+        pass
+    return sz
+
+
+def save_assets_file(**kw):
+    """Merge-write assets.json (paths under keys, sizes under 'sizes')."""
+    try:
+        with open(ASSETS_PATH) as f:
+            d = json.load(f) or {}
+    except Exception:
+        d = {}
+    for k, v in kw.items():
+        if k == "sizes":
+            d.setdefault("sizes", {}).update(v)
+        else:
+            d[k] = v
+    os.makedirs(PRESET_DIR, exist_ok=True)
+    with open(ASSETS_PATH, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+
+
 def resolve_assets():
     """{kind: {label, path or None}} — saved override first, then drop folders."""
     over = load_asset_overrides()
@@ -113,12 +145,14 @@ class _Args:
         self.last_wait_sec = last_wait_sec
 
 
-def worker(src, args, mode="natural", overlay=True):
+def worker(src, args, mode="natural", overlay=True, sizes=None):
     try:
+        sz = load_sizes()
+        sz.update({k: v for k, v in (sizes or {}).items() if v})
         base = os.path.splitext(os.path.basename(src))[0]
         out_dir = os.path.dirname(src)
         suffix = "_part1.mp4" if mode == "natural" else "_part1_广告.mp4"
-        out = os.path.join(out_dir, f"{base}{suffix}")
+        out = rosiecut.unique_path(os.path.join(out_dir, f"{base}{suffix}"))
         cache = os.path.join(out_dir, f"{base}_metrics.npz")
 
         log(f"分析录屏（首次约 1-2 分钟）: {os.path.basename(src)}")
@@ -149,14 +183,17 @@ def worker(src, args, mode="natural", overlay=True):
                     log(f"  {a[kind]['label']}: "
                         + (os.path.basename(p) if p else "未找到，跳过叠加"))
                 if precomp:
-                    log("  预合成动画铺在每个等待节拍（时长与节拍一致）")
+                    log(f"  预合成动画铺在每个等待节拍（时长与节拍一致，"
+                        f"宽度 {sz['precomp']:.0f}% 画面宽）")
                 if watermark:
-                    log("  fotor 水印加在最后一个等待节拍")
+                    log(f"  fotor 水印加在最后一个等待节拍（宽度 "
+                        f"{sz['watermark']:.0f}% 画面宽）")
         else:
             log("广告版本：保留 fotor logo 等待画面")
         log("渲染中…")
         rosiecut.render(src, segs, crop, out, dims=dims, precomp=precomp,
-                        watermark=watermark)
+                        watermark=watermark, precomp_pct=sz["precomp"],
+                        watermark_pct=sz["watermark"])
         log(f"✅ 完成: {out}")
         with LOCK:
             STATE.update(busy=False, done=True, ok=True, out=out)
@@ -213,6 +250,12 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .ov .paths span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  .ov .paths button{padding:4px 8px;font-size:11px}
  .ov.off{opacity:.45}
+ .ov .sizes{margin:8px 0 0 22px;display:flex;gap:14px;align-items:center;
+      flex-wrap:wrap}
+ .ov .sizes label{font-size:12px;color:#aaa}
+ .ov .sizes input{width:48px;background:#111;border:1px solid #333;color:#eee;
+      border-radius:6px;padding:4px 6px;margin:0 4px 0 6px;font-size:12px}
+ .ov .sizes small{color:#666;font-size:11px}
  details{margin-bottom:14px} summary{font-size:12px;color:#888;cursor:pointer}
  #apikey{width:100%;margin-top:8px}
 </style></head><body>
@@ -245,6 +288,11 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <div class="ov" id="ovbox">
   <label><input type="checkbox" id="overlay" checked onchange="syncOv()">
     叠加预合成动画 + fotor 水印 <small>（仅自然流：动画铺每个等待节拍，水印加在最后一拍）</small></label>
+  <div class="sizes">
+    <label>动画大小<input id="precomp_size" value="26">%</label>
+    <label>水印大小<input id="watermark_size" value="32">%</label>
+    <small>占画面宽度（按素材里图形本身的宽度算）</small>
+  </div>
   <div class="paths" id="ovpaths"></div>
 </div>
 <div class="opts">
@@ -307,7 +355,9 @@ function renderAssets(){
     row.appendChild(b);box.appendChild(row);}
 }
 async function loadAssets(){const r=await (await fetch('/assets')).json();
-  ASSETS=r.assets||{};renderAssets();}
+  ASSETS=r.assets||{};renderAssets();
+  if(r.sizes){for(const k of ['precomp','watermark'])
+    if(r.sizes[k])$(k+'_size').value=Math.round(r.sizes[k]*10)/10;}}
 function syncOv(){const nat=isNatural();
   $('overlay').disabled=!nat;
   $('ovbox').classList.toggle('off',!nat||!$('overlay').checked);}
@@ -329,7 +379,9 @@ async function run(){
     paint_sec:$('paint_sec').value,type_speed:$('type_speed').value,
     wait_sec:$('wait_sec').value,last_wait:$('last_wait').value,
     mode:document.querySelector('input[name=mode]:checked').value,
-    overlay:$('overlay').checked};
+    overlay:$('overlay').checked,
+    precomp_size:$('precomp_size').value,
+    watermark_size:$('watermark_size').value};
   if(!d.src){alert('请先选择录屏文件');return;}
   const r=await post('/run',d);
   if(r.error){alert(r.error);return;}
@@ -409,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/presets":
             self._json({"presets": load_presets()})
         elif self.path == "/assets":
-            self._json({"assets": resolve_assets()})
+            self._json({"assets": resolve_assets(), "sizes": load_sizes()})
         else:
             self._json({"error": "not found"}, 404)
 
@@ -425,12 +477,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             path = pick_movie(f"选择{ASSET_KINDS[kind][0]}素材")
             if path:
-                over = load_asset_overrides()
-                over[kind] = path
-                os.makedirs(PRESET_DIR, exist_ok=True)
-                with open(ASSETS_PATH, "w") as f:
-                    json.dump(over, f, ensure_ascii=False, indent=1)
-            self._json({"assets": resolve_assets()})
+                save_assets_file(**{kind: path})
+            self._json({"assets": resolve_assets(), "sizes": load_sizes()})
         elif self.path == "/pick":
             self._json({"path": pick_movie("选择手机录屏")})
         elif self.path == "/run":
@@ -454,8 +502,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "正在剪辑中"})
                     return
                 STATE.update(busy=True, done=False, ok=False, out=None, lines=[])
+            sizes = {}
+            for k in ("precomp", "watermark"):
+                try:
+                    v = float(str(d.get(f"{k}_size", "")).strip())
+                    if 1 <= v <= 100:
+                        sizes[k] = v
+                except ValueError:
+                    pass
+            if sizes:
+                save_assets_file(sizes=sizes)
             threading.Thread(target=worker,
-                             args=(src, args, mode, bool(d.get("overlay", True))),
+                             args=(src, args, mode, bool(d.get("overlay", True)),
+                                   sizes),
                              daemon=True).start()
             self._json({"ok": True})
         elif self.path == "/nl":

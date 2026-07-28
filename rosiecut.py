@@ -69,8 +69,11 @@ CACHE_VERSION = 10
 #               square's bottom edge aligned to the frame bottom
 PRECOMP_NAME = "预合成 1.mov"
 WATERMARK_NAME = "FOTOR水印裁剪过.mov"
-PRECOMP_Y = (OUT_H - OUT_W) // 2
-WATERMARK_Y = OUT_H - OUT_W
+# how wide the artwork itself is drawn, in % of the output width (the asset's
+# own transparent/black padding is measured away first, see content_bbox)
+PRECOMP_PCT = 26.0
+WATERMARK_PCT = 32.0
+WATERMARK_BOTTOM_PCT = 5.0   # gap from the artwork's bottom to the frame bottom
 # author's material folder: makes the assets resolve with no setup on that Mac
 MATERIAL_DIR = ("/Volumes/SN580 1TB Media/运营内容/海外运营/rosiediary_ai/素材")
 
@@ -116,6 +119,40 @@ def probe_range(path):
     if m.group(2) in ("pc", "tv"):
         return m.group(2)
     return "pc" if m.group(1).startswith("yuvj") else None
+
+
+def unique_path(path):
+    """Never clobber an earlier cut: foo.mp4 -> foo_2.mp4 -> foo_3.mp4 ..."""
+    if not os.path.exists(path):
+        return path
+    stem, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(f"{stem}_{n}{ext}"):
+        n += 1
+    return f"{stem}_{n}{ext}"
+
+
+def content_bbox(path, use_alpha):
+    """Bounding box of the asset's visible content, as fractions of its frame.
+
+    Scanned over every frame on a downscaled copy — the transparent (or black)
+    padding around the artwork must not count towards the on-screen size, so
+    sizing can be expressed as "how wide the artwork itself is".
+    """
+    vf = "alphaextract," if use_alpha else ""
+    r = subprocess.run([FFMPEG, "-loglevel", "error", "-i", path,
+                        "-vf", f"{vf}scale=160:160,format=gray",
+                        "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                       capture_output=True, creationflags=NO_WINDOW)
+    a = np.frombuffer(r.stdout, np.uint8)
+    if a.size < 160 * 160:
+        return 0.0, 0.0, 1.0, 1.0
+    a = a[: a.size - a.size % (160 * 160)].reshape(-1, 160, 160).max(axis=0)
+    ys, xs = np.where(a > 8)
+    if not len(xs):
+        return 0.0, 0.0, 1.0, 1.0
+    return (xs.min() / 160, ys.min() / 160,
+            (xs.max() + 1) / 160, (ys.max() + 1) / 160)
 
 
 def asset_duration(path):
@@ -478,7 +515,8 @@ def upscale_warning(crop):
 
 # ---------------------------------------------------------------- render
 def render(path, segs, crop, out_path, out_fps=30, dims=None,
-           precomp=None, watermark=None):
+           precomp=None, watermark=None, precomp_pct=PRECOMP_PCT,
+           watermark_pct=WATERMARK_PCT):
     # Select frames by decoder number (VFR-safe: matches the sequential indices used
     # in analysis) and give each segment its own constant rate so it lasts exactly
     # 'out' seconds, independent of the source's variable timestamps.
@@ -502,17 +540,34 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None,
     if watermark and ov_idx:
         lay["w"] = len(inputs)
         inputs.append(watermark)
-    src_y = lambda oy: y0 + int(round(oy * cw / OUT_W))
     # keep the base untouched: bend the overlays to ITS colour range, not vice versa
     rng = probe_range(path) if lay else None
     to_base = f",scale=out_range={rng}" if rng else ""
+    k = cw / OUT_W                       # output pixels -> source pixels
+
+    def place(asset, pct, use_alpha, anchor):
+        """(scaled width, x, y) in SOURCE pixels for an overlay layer.
+
+        Sizing and anchoring are done on the artwork, not on the asset frame,
+        then mapped into the source so the later crop+scale lands it exactly.
+        """
+        bx0, by0, bx1, by1 = content_bbox(asset, use_alpha)
+        s = (pct / 100 * OUT_W) / max(bx1 - bx0, 1e-6)   # asset width in output px
+        cx, cy = (bx0 + bx1) / 2 * s, (by0 + by1) / 2 * s
+        ox = OUT_W / 2 - cx
+        oy = ((OUT_H / 2 - cy) if anchor == "center"
+              else OUT_H * (1 - WATERMARK_BOTTOM_PCT / 100) - by1 * s)
+        w = max(int(round(s * k)) // 2 * 2, 2)
+        return w, x0 + int(round(ox * k)), y0 + int(round(oy * k))
     parts = [f"[0:v]split={n}" + "".join(f"[s{i}]" for i in range(n)) + ";"]
     if "p" in lay:
         parts.append(f"[{lay['p']}:v]split={len(ov_idx)}"
                      + "".join(f"[p{i}]" for i in ov_idx) + ";")
         p_dur = asset_duration(precomp)
+        p_w, p_x, p_y = place(precomp, precomp_pct, True, "center")
     if "w" in lay:
         w_dur = asset_duration(watermark)
+        w_w, w_x, w_y = place(watermark, watermark_pct, False, "bottom")
     for i, s in enumerate(segs):
         if i in dims:
             pre, r = dims[i]
@@ -527,11 +582,11 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None,
                 # the asset plays its whole animation across exactly this beat
                 f = (F / out_fps) / p_dur
                 parts.append(
-                    f"[p{i}]scale={cw}:-1,setpts=PTS*{f:.6f},fps={out_fps},"
+                    f"[p{i}]scale={p_w}:-1,setpts=PTS*{f:.6f},fps={out_fps},"
                     f"tpad=stop_mode=clone:stop_duration=0.2,"
                     f"format=yuva420p{to_base}[po{i}];")
                 parts.append(
-                    f"[{cur}][po{i}]overlay={x0}:{src_y(PRECOMP_Y)}:"
+                    f"[{cur}][po{i}]overlay={p_x}:{p_y}:"
                     f"shortest=0:repeatlast=0:eof_action=pass[bp{i}];")
                 cur = f"bp{i}"
             if "w" in lay and i == ov_idx[-1]:
@@ -539,14 +594,14 @@ def render(path, segs, crop, out_path, out_fps=30, dims=None,
                 # only the logo itself is drawn and the picture is untouched
                 f = (F / out_fps) / w_dur
                 parts.append(
-                    f"[{lay['w']}:v]scale={cw}:-1,format=rgba,"
+                    f"[{lay['w']}:v]scale={w_w}:-1,format=rgba,"
                     f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
                     f"a='max(max(r(X,Y),g(X,Y)),b(X,Y))',"
                     f"setpts=PTS*{f:.6f},fps={out_fps},"
                     f"tpad=stop_mode=clone:stop_duration=0.2,"
                     f"format=yuva420p{to_base}[wo];")
                 parts.append(
-                    f"[{cur}][wo]overlay={x0}:{src_y(WATERMARK_Y)}:"
+                    f"[{cur}][wo]overlay={w_x}:{w_y}:"
                     f"shortest=0:repeatlast=0:eof_action=pass[bw{i}];")
                 cur = f"bw{i}"
             parts.append(f"[{cur}]null[t{i}];")
@@ -601,13 +656,18 @@ def main():
                          "over the wait beats / the fotor watermark over the last one")
     ap.add_argument("--precomp", default=None, help="override pre-comp asset path")
     ap.add_argument("--watermark", default=None, help="override watermark asset path")
+    ap.add_argument("--precomp-size", type=float, default=PRECOMP_PCT,
+                    help="pre-comp artwork width, %% of the output width")
+    ap.add_argument("--watermark-size", type=float, default=WATERMARK_PCT,
+                    help="watermark artwork width, %% of the output width")
     ap.add_argument("--plan-only", action="store_true", help="print the plan, don't render")
     args = ap.parse_args()
 
     src_dir = os.path.dirname(os.path.abspath(args.input))
     base = os.path.splitext(os.path.basename(args.input))[0]
     suffix = "_part1.mp4" if args.mode == "natural" else "_part1_广告.mp4"
-    out = args.output or os.path.join(src_dir, f"{base}{suffix}")
+    # an explicit -o is used as given; the default name never clobbers an earlier cut
+    out = args.output or unique_path(os.path.join(src_dir, f"{base}{suffix}"))
     cache = os.path.join(src_dir, f"{base}_metrics.npz")
 
     metrics, fps, W, H, times = analyze(args.input, cache)
@@ -644,7 +704,8 @@ def main():
             print(f"overlay: precomp {precomp or '未找到（跳过）'}")
             print(f"         watermark {watermark or '未找到（跳过）'}")
     render(args.input, segs, crop, out, dims=dims, precomp=precomp,
-           watermark=watermark)
+           watermark=watermark, precomp_pct=args.precomp_size,
+           watermark_pct=args.watermark_size)
     print(f"done: {out}")
 
 
