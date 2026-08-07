@@ -71,11 +71,12 @@ PRECOMP_NAME = "预合成 1.mov"
 WATERMARK_NAME = "FOTOR水印裁剪过.mov"
 # How wide the artwork itself is drawn, in % of the output width (the asset's own
 # transparent/black padding is measured away first, see content_bbox). Both land
-# dead centre. Defaults match the hand-built reference edit: there the pre-comp
-# sat at scale 0.2 on a 1170-wide canvas (=13.7% of the width for the asset frame,
-# 7.4% for the artwork inside it) and the fotor lockup at scale 1.79 (=62%).
+# dead centre. The pre-comp default matches the hand-built reference edit (scale
+# 0.2 on a 1170-wide canvas = 13.7% of the width for the asset frame, 7.4% for the
+# artwork in it); the watermark default matches the reference frame it was sized
+# against (the lockup spans ~44% of the frame width there).
 PRECOMP_PCT = 7.4
-WATERMARK_PCT = 62.0
+WATERMARK_PCT = 44.0
 # author's material folder: makes the assets resolve with no setup on that Mac
 MATERIAL_DIR = ("/Volumes/SN580 1TB Media/运营内容/海外运营/rosiediary_ai/素材")
 

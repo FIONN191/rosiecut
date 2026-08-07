@@ -289,8 +289,10 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
   <label><input type="checkbox" id="overlay" checked onchange="syncOv()">
     叠加预合成动画 + fotor 水印 <small>（仅自然流：动画铺在除末拍外的等待节拍，末拍只放水印，都居中）</small></label>
   <div class="sizes">
-    <label>动画大小<input id="precomp_size" value="26">%</label>
-    <label>水印大小<input id="watermark_size" value="32">%</label>
+    <label>动画大小<input id="precomp_size">%</label>
+    <label>水印大小<input id="watermark_size">%</label>
+    <button onclick="resetSizes()">恢复默认</button>
+    <small id="sizehint"></small>
     <small>占画面宽度（按素材里图形本身的宽度算）</small>
   </div>
   <div class="paths" id="ovpaths"></div>
@@ -354,10 +356,16 @@ function renderAssets(){
       if(r.assets){ASSETS=r.assets;renderAssets();}};
     row.appendChild(b);box.appendChild(row);}
 }
+let DEFSIZES={};
+function showSizes(s){for(const k of ['precomp','watermark'])
+  if(s[k])$(k+'_size').value=Math.round(s[k]*10)/10;}
+function resetSizes(){showSizes(DEFSIZES);}
 async function loadAssets(){const r=await (await fetch('/assets')).json();
   ASSETS=r.assets||{};renderAssets();
-  if(r.sizes){for(const k of ['precomp','watermark'])
-    if(r.sizes[k])$(k+'_size').value=Math.round(r.sizes[k]*10)/10;}}
+  DEFSIZES=r.defaults||{};
+  if(r.sizes)showSizes(r.sizes);
+  if(r.defaults)$('sizehint').textContent=
+    `默认 ${r.defaults.precomp} / ${r.defaults.watermark}`;}
 function syncOv(){const nat=isNatural();
   $('overlay').disabled=!nat;
   $('ovbox').classList.toggle('off',!nat||!$('overlay').checked);}
@@ -461,7 +469,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/presets":
             self._json({"presets": load_presets()})
         elif self.path == "/assets":
-            self._json({"assets": resolve_assets(), "sizes": load_sizes()})
+            self._json({"assets": resolve_assets(), "sizes": load_sizes(),
+                        "defaults": {"precomp": rosiecut.PRECOMP_PCT,
+                                     "watermark": rosiecut.WATERMARK_PCT}})
         else:
             self._json({"error": "not found"}, 404)
 
