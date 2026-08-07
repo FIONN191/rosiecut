@@ -37,10 +37,10 @@
 两个素材文件按名字查找，顺序是：界面里「选择…」指定过的路径 → `<配置目录>/assets/` →
 app 旁边的 `assets/` → 作者的素材文件夹。文件名要求：
 
-| 素材 | 文件名 | 落点 |
-|---|---|---|
-| 预合成加载动画（带 alpha） | `预合成 1.mov` | 按输出宽度铺满、画面正中 |
-| fotor 水印（黑底） | `FOTOR水印裁剪过.mov` | 按输出宽度铺满、底边对齐画面底部 |
+| 素材 | 文件名 | 用在哪 | 默认大小 |
+|---|---|---|---|
+| 预合成加载动画 | `预合成 1.mov` | 除末拍外的每个等待节拍，居中 | 图形占画面宽 7.4% |
+| fotor 水印 | `FOTOR水印裁剪过.mov` | 只在最后一个等待节拍，居中 | 图形占画面宽 44% |
 
 Windows 上把两个文件放进 `%APPDATA%\RosieCut\assets\`（或用界面里的「选择…」指一次，路径会记住）。
 找不到素材时不会报错，只是跳过叠加并在日志里写明。
@@ -72,7 +72,7 @@ macOS 是原生窗口；Windows 打开后在默认浏览器里操作（本地服
 | 等待节拍 | 0.8 | 每次生成等待压成多少秒 |
 | 收尾 | 0.8 | 最后一次生成等待时长 |
 
-命令行：`RosieCut --cli input.mp4 [-o out.mp4] [--mode natural|ad] [--target 16] [--paint-sec 1.67] [--type-speed 9] [--wait-sec 0.8] [--last-wait-sec 0.8] [--no-overlay] [--precomp-size 26] [--watermark-size 32] [--plan-only]`
+命令行：`RosieCut --cli input.mp4 [-o out.mp4] [--mode natural|ad] [--target 16] [--paint-sec 1.67] [--type-speed 9] [--wait-sec 0.8] [--last-wait-sec 0.8] [--no-overlay] [--precomp-size 7.4] [--watermark-size 44] [--plan-only]`
 （`-o` 给了就按给的写；不给则用默认命名并自动避开已存在的成片。）
 
 ## 构建
