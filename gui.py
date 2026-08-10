@@ -250,6 +250,10 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .ov .paths span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  .ov .paths button{padding:4px 8px;font-size:11px}
  .ov.off{opacity:.45}
+ body.drag{outline:2px dashed #0a84ff;outline-offset:-10px}
+ #drophint{display:none;font-size:12px;color:#0a84ff;margin:-8px 0 12px 2px}
+ body.drag #drophint{display:block}
+ #dropmsg{font-size:12px;color:#888;margin:-8px 0 12px 2px;min-height:15px}
  .ov .sizes{margin:8px 0 0 22px;display:flex;gap:14px;align-items:center;
       flex-wrap:wrap}
  .ov .sizes label{font-size:12px;color:#aaa}
@@ -262,9 +266,11 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <h1>RosieCut 自动剪辑</h1>
 <div class="sub">Fotor 录屏 → 涂抹演示成片（1080×1920 · 30fps · 无音轨）。用人话说怎么剪。</div>
 <div class="row">
-  <input type="text" id="src" placeholder="选择或粘贴录屏文件路径…">
+  <input type="text" id="src" placeholder="把录屏拖进窗口，或选择/粘贴文件路径…">
   <button onclick="pick()">选择文件…</button>
 </div>
+<div id="drophint">松手即载入录屏</div>
+<div id="dropmsg"></div>
 <div class="nl">
   <input type="text" id="nl" placeholder="用人话说：涂抹2秒、打字快一点、总时长15秒…"
          onkeydown="if(event.key==='Enter')applyNl()">
@@ -317,7 +323,24 @@ const $=id=>document.getElementById(id);
 async function post(u,d){const r=await fetch(u,{method:'POST',
   headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});
   return r.json();}
-async function pick(){const r=await post('/pick');if(r.path)$('src').value=r.path;}
+async function pick(){const r=await post('/pick');if(r.path)dropped(r.path);}
+// drag & drop: the native window hands the real path to python (which calls
+// dropped() directly); in browser mode we resolve the name to a path server-side
+function dropped(p){$('src').value=p;
+  $('dropmsg').textContent='已载入：'+p.split('/').pop().split('\\\\').pop();}
+let dragDepth=0;
+function setDrag(on){document.body.classList.toggle('drag',on);}
+window.addEventListener('dragenter',e=>{e.preventDefault();dragDepth++;setDrag(true);});
+window.addEventListener('dragover',e=>{e.preventDefault();});
+window.addEventListener('dragleave',e=>{if(--dragDepth<=0){dragDepth=0;setDrag(false);}});
+window.addEventListener('drop',async e=>{
+  e.preventDefault();dragDepth=0;setDrag(false);
+  const f=(e.dataTransfer.files||[])[0];
+  if(!f){$('dropmsg').textContent='没识别到文件';return;}
+  $('dropmsg').textContent='读取「'+f.name+'」…';
+  const r=await post('/drop_resolve',{name:f.name,size:f.size});
+  if(r.path)dropped(r.path); else $('dropmsg').textContent=r.error||'载入失败';
+});
 function curParams(){return {target:$('target').value,paint_sec:$('paint_sec').value,
   type_speed:$('type_speed').value,wait_sec:$('wait_sec').value,
   last_wait_sec:$('last_wait').value};}
@@ -408,6 +431,76 @@ setInterval(()=>fetch('/ping',{method:'POST'}),2000);
 </script></body></html>"""
 
 
+DROPPED = {}        # {filename: (path, timestamp)} — real paths from the native window
+VIDEO_EXT = (".mp4", ".mov", ".m4v")
+
+
+def on_native_drop(event):
+    """Native-window drop: pywebview hands us the real filesystem path."""
+    try:
+        for f in (event.get("dataTransfer") or {}).get("files") or []:
+            p = f.get("pywebviewFullPath")
+            if p and os.path.isfile(p):
+                with LOCK:
+                    DROPPED[os.path.basename(p)] = (p, time.time())
+                if WINDOW:
+                    WINDOW.evaluate_js(f"window.dropped && dropped({json.dumps(p)})")
+    except Exception:
+        log("拖入处理失败:\n" + traceback.format_exc())
+
+
+def register_drop():
+    """Ask the native window for drop events (no-op in browser mode)."""
+    if not WINDOW:
+        return
+    try:
+        from webview.dom import DOMEventHandler
+        body = WINDOW.dom.get_element("body")
+        body.events.dragover += DOMEventHandler(lambda e: None, prevent_default=True)
+        body.events.drop += DOMEventHandler(on_native_drop, prevent_default=True)
+    except Exception:
+        pass    # browser fallback still resolves drops by name
+
+
+def search_file(name, size=None, budget=4.0):
+    """Browser mode gets no path from a drop — find the file by name ourselves.
+
+    Looks in the folder last used, then the usual media folders; a size match
+    settles same-name collisions.
+    """
+    if not name.lower().endswith(VIDEO_EXT):
+        return None
+    roots, seen = [], set()
+    for d in ([load_last_dir()] + [os.path.expanduser(f"~/{x}") for x in
+                                  ("Desktop", "Downloads", "Movies", "Videos",
+                                   "Documents")]):
+        if d and os.path.isdir(d) and d not in seen:
+            seen.add(d)
+            roots.append(d)
+    deadline, hits = time.time() + budget, []
+    for root in roots:
+        for cur, dirs, files in os.walk(root):
+            if time.time() > deadline:
+                break
+            if cur[len(root):].count(os.sep) >= 3:
+                dirs[:] = []
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if name in files:
+                p = os.path.join(cur, name)
+                if size is None or abs(os.path.getsize(p) - int(size)) < 2:
+                    return p
+                hits.append(p)
+    return hits[0] if len(hits) == 1 else None
+
+
+def load_last_dir():
+    try:
+        with open(ASSETS_PATH) as f:
+            return (json.load(f) or {}).get("last_dir")
+    except Exception:
+        return None
+
+
 def pick_movie(prompt):
     """Native OS file picker returning a real path (a browser's file input can't).
 
@@ -490,7 +583,24 @@ class Handler(BaseHTTPRequestHandler):
                 save_assets_file(**{kind: path})
             self._json({"assets": resolve_assets(), "sizes": load_sizes()})
         elif self.path == "/pick":
-            self._json({"path": pick_movie("选择手机录屏")})
+            p = pick_movie("选择手机录屏")
+            if p:
+                save_assets_file(last_dir=os.path.dirname(p))
+            self._json({"path": p})
+        elif self.path == "/drop_resolve":
+            d = self._read()
+            name = os.path.basename((d.get("name") or "").strip())
+            if not name:
+                self._json({"error": "没有识别到文件"})
+                return
+            with LOCK:                       # native window already knows the path
+                hit = DROPPED.pop(name, None)
+            path = hit[0] if hit else search_file(name, d.get("size"))
+            if not path:
+                self._json({"error": f"没找到「{name}」的位置，请点「选择文件…」"})
+                return
+            save_assets_file(last_dir=os.path.dirname(path))
+            self._json({"path": path})
         elif self.path == "/run":
             d = self._read()
             src = d.get("src", "")
@@ -621,6 +731,9 @@ def run_gui():
             WINDOW = webview.create_window("RosieCut 自动剪辑", url,
                                            width=720, height=820,
                                            min_size=(560, 640))
+            # a drop listener has to exist before the drop happens: only then does
+            # pywebview capture the dragged paths and pass them through to python
+            WINDOW.events.loaded += register_drop
             webview.start()      # blocks until the window is closed
             os._exit(0)          # closing the window quits the app
         except Exception:
