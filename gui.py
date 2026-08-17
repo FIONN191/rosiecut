@@ -48,6 +48,8 @@ def reveal(path):
 PRESET_DIR = app_support_dir()
 PRESET_PATH = os.path.join(PRESET_DIR, "presets.json")
 ASSETS_PATH = os.path.join(PRESET_DIR, "assets.json")
+HISTORY_PATH = os.path.join(PRESET_DIR, "history.json")
+HISTORY_MAX = 200
 WINDOW = None      # pywebview window (native mac); None in browser mode
 WEBVIEW = None     # the webview module, when a native window is used
 DEFAULT_PRESETS = {
@@ -76,6 +78,38 @@ def save_presets(d):
     os.makedirs(PRESET_DIR, exist_ok=True)
     with open(PRESET_PATH, "w") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
+
+
+def load_history():
+    """Past cuts, newest first."""
+    try:
+        with open(HISTORY_PATH) as f:
+            d = json.load(f)
+            return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def save_history(items):
+    os.makedirs(PRESET_DIR, exist_ok=True)
+    with open(HISTORY_PATH, "w") as f:
+        json.dump(items[:HISTORY_MAX], f, ensure_ascii=False, indent=1)
+
+
+def add_history(rec):
+    items = load_history()
+    items.insert(0, rec)
+    save_history(items)
+
+
+def history_view():
+    """History plus whether each output file is still on disk."""
+    items = load_history()
+    for it in items:
+        it["out_exists"] = bool(it.get("out")) and os.path.isfile(it["out"])
+        it["name"] = os.path.basename(it.get("src") or "")
+        it["out_name"] = os.path.basename(it.get("out") or "")
+    return items
 
 
 ASSET_KINDS = {"precomp": ("预合成动画", rosiecut.PRECOMP_NAME),
@@ -146,9 +180,15 @@ class _Args:
 
 
 def worker(src, args, mode="natural", overlay=True, sizes=None):
+    t0 = time.time()
+    sz = load_sizes()
+    sz.update({k: v for k, v in (sizes or {}).items() if v})
+    rec = {"id": f"{t0:.3f}", "ts": t0, "src": src, "out": None, "mode": mode,
+           "overlay": bool(overlay), "sizes": dict(sz), "ok": False, "err": "",
+           "params": {"target": "" if args.target is None else args.target,
+                      "paint_sec": args.paint_sec, "type_speed": args.type_speed,
+                      "wait_sec": args.wait_sec, "last_wait": args.last_wait_sec}}
     try:
-        sz = load_sizes()
-        sz.update({k: v for k, v in (sizes or {}).items() if v})
         base = os.path.splitext(os.path.basename(src))[0]
         out_dir = os.path.dirname(src)
         suffix = "_part1.mp4" if mode == "natural" else "_part1_广告.mp4"
@@ -158,10 +198,12 @@ def worker(src, args, mode="natural", overlay=True, sizes=None):
         log(f"分析录屏（首次约 1-2 分钟）: {os.path.basename(src)}")
         metrics, fps, W, H, times = rosiecut.analyze(src, cache, log=log)
         log(f"源分辨率: {W}×{H}")
+        rec["res"] = f"{W}×{H}"
         runs = rosiecut.classify(metrics, fps)
         segs = rosiecut.plan(runs, fps, args, times)
         total = sum(s["out"] for s in segs)
         log(f"分段计划: {len(segs)} 段, 输出约 {total:.1f}s")
+        rec.update(segs=len(segs), dur=round(total, 2))
         for s in segs:
             log(f"  {s['kind']:5s} {s['start']:7.2f}-{s['end']:7.2f}s"
                 f"  x{s['speed']:<6.2f} -> {s['out']:.2f}s")
@@ -195,10 +237,15 @@ def worker(src, args, mode="natural", overlay=True, sizes=None):
                         watermark=watermark, precomp_pct=sz["precomp"],
                         watermark_pct=sz["watermark"])
         log(f"✅ 完成: {out}")
+        rec.update(ok=True, out=out, secs=round(time.time() - t0, 1))
+        add_history(rec)
         with LOCK:
             STATE.update(busy=False, done=True, ok=True, out=out)
-    except Exception:
+    except Exception as e:
         log("❌ 出错了:\n" + traceback.format_exc())
+        rec.update(err=f"{type(e).__name__}: {e}"[:300],
+                   secs=round(time.time() - t0, 1))
+        add_history(rec)
         with LOCK:
             STATE.update(busy=False, done=True, ok=False)
 
@@ -254,6 +301,26 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  #drophint{display:none;font-size:12px;color:#0a84ff;margin:-8px 0 12px 2px}
  body.drag #drophint{display:block}
  #dropmsg{font-size:12px;color:#888;margin:-8px 0 12px 2px;min-height:15px}
+ #histbox{margin-top:18px}
+ #histbox summary{font-size:13px;color:#aaa}
+ #histhead{display:flex;justify-content:space-between;align-items:center;
+      margin:10px 0 6px}
+ #histhead small{color:#666;font-size:11px}
+ #histhead button{padding:4px 9px;font-size:11px}
+ .h{border:1px solid #2a2a2c;border-radius:8px;padding:8px 10px;margin-bottom:6px;
+      background:#161618}
+ .h .t{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+ .h .name{font-size:13px;color:#eee;overflow:hidden;text-overflow:ellipsis;
+      white-space:nowrap;max-width:100%}
+ .h .when{font:11px Menlo,monospace;color:#777}
+ .h .tag{font-size:11px;padding:1px 6px;border-radius:4px;background:#2b2b2e;color:#bbb}
+ .h .tag.nat{background:#123a1c;color:#7ee29a} .h .tag.ad{background:#3a2a12;color:#e2b87e}
+ .h .tag.bad{background:#3a1414;color:#ff9b9b}
+ .h .meta{font-size:11px;color:#777;margin-top:3px;word-break:break-all}
+ .h .acts{display:flex;gap:6px;margin-top:7px}
+ .h .acts button{padding:4px 9px;font-size:11px}
+ .h .acts button:disabled{opacity:.35}
+ #histempty{font-size:12px;color:#666;padding:6px 2px}
  .ov .sizes{margin:8px 0 0 22px;display:flex;gap:14px;align-items:center;
       flex-wrap:wrap}
  .ov .sizes label{font-size:12px;color:#aaa}
@@ -317,17 +384,25 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <button id="go" onclick="run()">开始剪辑</button>
 <div id="log"></div>
 <button id="reveal" onclick="post('/reveal')">在访达中显示成片</button>
+<details id="histbox">
+  <summary>历史记录 <span id="histcount"></span></summary>
+  <div id="histhead">
+    <small>点「载入」把当时的文件和参数原样填回上面</small>
+    <button onclick="clearHist()">清空</button>
+  </div>
+  <div id="histlist"></div>
+</details>
 <script>
 let seen=0, timer=null;
 const $=id=>document.getElementById(id);
 async function post(u,d){const r=await fetch(u,{method:'POST',
   headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});
   return r.json();}
-async function pick(){const r=await post('/pick');if(r.path)dropped(r.path);}
+async function pick(){const r=await post('/pick');if(r.path)dropped(r.path,r.name);}
 // drag & drop: the native window hands the real path to python (which calls
 // dropped() directly); in browser mode we resolve the name to a path server-side
-function dropped(p){$('src').value=p;
-  $('dropmsg').textContent='已载入：'+p.split('/').pop().split('\\\\').pop();}
+function dropped(p,name){$('src').value=p;
+  $('dropmsg').textContent=p?'已载入：'+(name||p):'';}
 let dragDepth=0;
 function setDrag(on){document.body.classList.toggle('drag',on);}
 window.addEventListener('dragenter',e=>{e.preventDefault();dragDepth++;setDrag(true);});
@@ -339,7 +414,7 @@ window.addEventListener('drop',async e=>{
   if(!f){$('dropmsg').textContent='没识别到文件';return;}
   $('dropmsg').textContent='读取「'+f.name+'」…';
   const r=await post('/drop_resolve',{name:f.name,size:f.size});
-  if(r.path)dropped(r.path); else $('dropmsg').textContent=r.error||'载入失败';
+  if(r.path)dropped(r.path,r.name); else $('dropmsg').textContent=r.error||'载入失败';
 });
 function curParams(){return {target:$('target').value,paint_sec:$('paint_sec').value,
   type_speed:$('type_speed').value,wait_sec:$('wait_sec').value,
@@ -425,8 +500,65 @@ async function poll(){
   if(r.lines.length){$('log').textContent+=r.lines.join('\\n')+'\\n';
     $('log').scrollTop=$('log').scrollHeight;seen=r.n;}
   if(r.done){clearInterval(timer);$('go').disabled=false;$('go').textContent='开始剪辑';
-    if(r.ok)$('reveal').style.display='block';}
+    if(r.ok)$('reveal').style.display='block';
+    loadHist();}
 }
+let HIST=[];
+function fmtWhen(ts){const d=new Date(ts*1000), p=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} `
+    + `${p(d.getHours())}:${p(d.getMinutes())}`;}
+async function loadHist(){const r=await (await fetch('/history')).json();
+  HIST=r.items||[];renderHist();}
+function renderHist(){
+  const box=$('histlist');box.innerHTML='';
+  $('histcount').textContent=HIST.length?`（${HIST.length}）`:'';
+  if(!HIST.length){box.innerHTML='<div id="histempty">还没有剪辑记录</div>';return;}
+  HIST.forEach((h,i)=>{
+    const d=document.createElement('div');d.className='h';
+    const ok=h.ok, tag=ok?(h.mode==='natural'?'<span class="tag nat">自然流</span>'
+      :'<span class="tag ad">广告</span>'):'<span class="tag bad">失败</span>';
+    const size=ok&&h.overlay?`动画${Math.round(h.sizes.precomp)}% 水印${Math.round(h.sizes.watermark)}%`
+      :(ok?'未叠加':'');
+    const info=ok?`${h.segs||'?'} 段 · ${h.dur||'?'}s · ${h.res||''} · 用时${h.secs||'?'}s`
+      :(h.err||'出错');
+    d.innerHTML=`<div class="t"><span class="when">${fmtWhen(h.ts)}</span>${tag}`
+      +`<span class="name">${h.name||''}</span></div>`
+      +`<div class="meta">${info}${size?' · '+size:''}`
+      +(ok?`<br>成片：${h.out_name||''}${h.out_exists?'':' <span style="color:#ff9b9b">(已不在原位置)</span>'}`:'')
+      +`</div>`;
+    const acts=document.createElement('div');acts.className='acts';
+    const b1=document.createElement('button');b1.textContent='载入';
+    b1.onclick=()=>histApply(i);acts.appendChild(b1);
+    if(ok){const b2=document.createElement('button');b2.textContent='显示成片';
+      b2.disabled=!h.out_exists;
+      b2.onclick=async()=>{const r=await post('/history_reveal',{id:h.id});
+        if(r.error)alert(r.error);};acts.appendChild(b2);}
+    const b3=document.createElement('button');b3.textContent='删除';
+    b3.onclick=async()=>{const r=await post('/history_delete',{id:h.id});
+      HIST=r.items||[];renderHist();};acts.appendChild(b3);
+    d.appendChild(acts);box.appendChild(d);
+  });
+}
+function histApply(i){
+  const h=HIST[i];if(!h)return;
+  $('src').value=h.src||'';
+  $('dropmsg').textContent=h.src?'已载入：'+(h.name||h.src):'';
+  const p=h.params||{};
+  for(const [k,id] of [['target','target'],['paint_sec','paint_sec'],
+      ['type_speed','type_speed'],['wait_sec','wait_sec'],['last_wait','last_wait']])
+    if(p[k]!==undefined&&p[k]!==null)$(id).value=p[k];
+  const r=document.querySelector(`input[name=mode][value="${h.mode||'natural'}"]`);
+  if(r)r.checked=true;
+  $('overlay').checked=h.overlay!==false;
+  if(h.sizes){showSizes(h.sizes);}
+  syncOv();
+  $('nlmsg').textContent='已载入历史记录的文件与参数';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function clearHist(){if(!HIST.length)return;
+  if(!confirm('清空所有剪辑记录？成片文件不会被删除。'))return;
+  const r=await post('/history_clear');HIST=r.items||[];renderHist();}
+loadHist();
 setInterval(()=>fetch('/ping',{method:'POST'}),2000);
 </script></body></html>"""
 
@@ -444,7 +576,9 @@ def on_native_drop(event):
                 with LOCK:
                     DROPPED[os.path.basename(p)] = (p, time.time())
                 if WINDOW:
-                    WINDOW.evaluate_js(f"window.dropped && dropped({json.dumps(p)})")
+                    WINDOW.evaluate_js(
+                        "window.dropped && dropped(%s,%s)"
+                        % (json.dumps(p), json.dumps(os.path.basename(p))))
     except Exception:
         log("拖入处理失败:\n" + traceback.format_exc())
 
@@ -561,6 +695,8 @@ class Handler(BaseHTTPRequestHandler):
                             "ok": STATE["ok"]})
         elif self.path == "/presets":
             self._json({"presets": load_presets()})
+        elif self.path == "/history":
+            self._json({"items": history_view()})
         elif self.path == "/assets":
             self._json({"assets": resolve_assets(), "sizes": load_sizes(),
                         "defaults": {"precomp": rosiecut.PRECOMP_PCT,
@@ -586,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
             p = pick_movie("选择手机录屏")
             if p:
                 save_assets_file(last_dir=os.path.dirname(p))
-            self._json({"path": p})
+            self._json({"path": p, "name": os.path.basename(p or "")})
         elif self.path == "/drop_resolve":
             d = self._read()
             name = os.path.basename((d.get("name") or "").strip())
@@ -600,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": f"没找到「{name}」的位置，请点「选择文件…」"})
                 return
             save_assets_file(last_dir=os.path.dirname(path))
-            self._json({"path": path})
+            self._json({"path": path, "name": os.path.basename(path)})
         elif self.path == "/run":
             d = self._read()
             src = d.get("src", "")
@@ -686,6 +822,23 @@ class Handler(BaseHTTPRequestHandler):
                 out = STATE["out"]
             if out:
                 reveal(out)
+            self._json({"ok": True})
+        elif self.path == "/history_delete":
+            hid = str(self._read().get("id") or "")
+            save_history([it for it in load_history() if it.get("id") != hid])
+            self._json({"items": history_view()})
+        elif self.path == "/history_clear":
+            save_history([])
+            self._json({"items": []})
+        elif self.path == "/history_reveal":
+            hid = str(self._read().get("id") or "")
+            # only ever reveal a path this app itself recorded
+            it = next((h for h in load_history() if h.get("id") == hid), None)
+            out = (it or {}).get("out")
+            if not out or not os.path.isfile(out):
+                self._json({"error": "成片已不在原位置（被移动或删除）"})
+                return
+            reveal(out)
             self._json({"ok": True})
         else:
             self._json({"error": "not found"}, 404)
